@@ -5,6 +5,7 @@ import { FilePickerPlugin } from '@ohos-rs/ability-plugin-filepicker';
 import { PinchPlugin } from '@ohos-rs/ability-plugin-pinch';
 import { FileDropInPlugin } from '@ohos-rs/ability-plugin-filedropin';
 import { FileLaunchPlugin } from '@ohos-rs/ability-plugin-filelaunch';
+import { FileTrashPlugin } from '@ohos-rs/ability-plugin-filetrash';
 import { OpenBySysPlugin } from '@ohos-rs/ability-plugin-openbysys';
 import { ImePlugin } from '@ohos-rs/ability-plugin-ime';
 import { UrlPlugin } from '@ohos-rs/ability-plugin-url';
@@ -46,6 +47,7 @@ export default class EntryAbility extends NativeAbility {
     new LazyPlugin((): BridgePlugin => new PinchPlugin()),
     new LazyPlugin((): BridgePlugin => new FileDropInPlugin()),
     new LazyPlugin((): BridgePlugin => fileLaunch),
+    new LazyPlugin((): BridgePlugin => new FileTrashPlugin()),
     new LazyPlugin((): BridgePlugin => new OpenBySysPlugin()),
     new LazyPlugin((): BridgePlugin => new ImePlugin()),
     new LazyPlugin((): BridgePlugin => new UrlPlugin()),

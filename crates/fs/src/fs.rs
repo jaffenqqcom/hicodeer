@@ -932,12 +932,48 @@ impl Fs for RealFs {
         // its target and leave the link behind.
         let path = std::path::absolute(path).context("Could not make the path absolute")?;
 
-        let entry = smol::unblock(move || trash::delete_with_info(path))
-            .await
-            .context("Could not trash file or dir")?
-            .into();
+        // [OHOS PORT BEGIN] This platform has no writable freedesktop trash, and its own
+        // recycle bin is reachable only through the file manager service. Moving the item
+        // through that service is what makes it restorable from the system file manager;
+        // the freedesktop path below would bury it inside the application's home instead.
+        // Restoring it back has no third-party entry point, so callers that must undo a
+        // deletion keep their own copy.
+        #[cfg(target_env = "ohos")]
+        {
+            use openharmony_ability_plugin_filetrash::FileTrashExt as _;
 
-        Ok(self.trash.lock().insert(entry))
+            let app = openharmony_ability::global_app().ok_or_else(|| {
+                anyhow::anyhow!("the OHOS application handle is unavailable on this thread")
+            })?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("cannot trash a path without a file name"))?
+                .to_os_string();
+            let original_parent = path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("cannot trash a path without a parent"))?
+                .to_path_buf();
+            let trash_uri = app
+                .move_to_trash(path.to_string_lossy().into_owned())
+                .await?;
+            let entry = TrashedEntry {
+                id: OsString::from(trash_uri),
+                name,
+                original_parent,
+            };
+            return Ok(self.trash.lock().insert(entry));
+        }
+        // [OHOS PORT END]
+
+        #[cfg(not(target_env = "ohos"))]
+        {
+            let entry = smol::unblock(move || trash::delete_with_info(path))
+                .await
+                .context("Could not trash file or dir")?
+                .into();
+
+            Ok(self.trash.lock().insert(entry))
+        }
     }
 
     async fn open_sync(&self, path: &Path) -> Result<Box<dyn ReadSeek + Send + Sync>> {

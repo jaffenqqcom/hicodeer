@@ -1877,6 +1877,11 @@ impl OhosWindow {
                     // point, so they never reach here; the arm only makes the match
                     // exhaustive.
                     ImeEvent::BackspaceEvent(_) | ImeEvent::DeleteRightEvent(_) => {}
+                    // Composition text is shown by the IME's own candidate window, and
+                    // GPUI has no setter for marked text, so the preview is not mirrored
+                    // into the buffer. The committed character arrives later as
+                    // `TextInputEvent`.
+                    ImeEvent::PreviewEvent { .. } => {}
                 }
             }
             InputEvent::KeyEvent(key_event) => {

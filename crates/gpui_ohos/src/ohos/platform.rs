@@ -17,6 +17,7 @@ use openharmony_ability_plugin_filelaunch::FileLaunchBridgePlugin;
 use openharmony_ability_plugin_filepicker::{
     FileDialogOptions, FilePickerBridgePlugin, FilePickerExt, dialog_type,
 };
+use openharmony_ability_plugin_filetrash::FileTrashBridgePlugin;
 use openharmony_ability_plugin_ime::ImeBridgePlugin;
 use openharmony_ability_plugin_openbysys::{OpenBySysBridgePlugin, OpenBySysExt};
 use openharmony_ability_plugin_pinch::PinchBridgePlugin;
@@ -176,6 +177,11 @@ impl OhosPlatform {
         if let Err(error) = app.register_plugin(ImeBridgePlugin) {
             log::error!(
                 "register_plugins: register_plugin(ImeBridgePlugin) failed: {error}"
+            );
+        }
+        if let Err(error) = app.register_plugin(FileTrashBridgePlugin) {
+            log::error!(
+                "register_plugins: register_plugin(FileTrashBridgePlugin) failed: {error}"
             );
         }
         if let Err(error) = app.register_plugin(OpenBySysBridgePlugin) {

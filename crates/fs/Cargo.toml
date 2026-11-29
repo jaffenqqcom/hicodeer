@@ -59,6 +59,12 @@ async-std.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "0.1"
 
+# The system recycle bin is only reachable through the OHOS file manager service, which the
+# capability plugin bridges.
+[target.'cfg(target_env = "ohos")'.dependencies]
+openharmony-ability = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
+openharmony-ability-plugin-filetrash = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
+
 [package.metadata.cargo-shear]
 ignored = ["async-std"]
 

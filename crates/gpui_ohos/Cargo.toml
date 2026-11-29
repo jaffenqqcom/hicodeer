@@ -41,6 +41,7 @@ font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "11052312
 openharmony-ability = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
 openharmony-ability-plugin-cursor = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
 openharmony-ability-plugin-filepicker = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
+openharmony-ability-plugin-filetrash = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
 openharmony-ability-plugin-pinch = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
 openharmony-ability-plugin-filedropin = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }
 openharmony-ability-plugin-filelaunch = { git = "https://github.com/jaffenqqcom/openharmony-ability-hicodeer", branch = "main" }

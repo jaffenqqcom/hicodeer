@@ -7719,6 +7719,16 @@ impl Workspace {
         }
     }
 
+    /// Captures the layout and writes it immediately, without the debounce.
+    ///
+    /// Used when the workspace is about to be released: the debounced save is
+    /// cancelled with the entity, so nothing would reach the database and the
+    /// next open would fall back to default docks.
+    #[cfg(target_env = "ohos")]
+    pub(crate) fn save_layout_now(&self, window: &mut Window, cx: &mut App) {
+        self.serialize_workspace_internal(window, cx).detach();
+    }
+
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
         let Some(database_id) = self.database_id() else {
             return Task::ready(());
@@ -7913,6 +7923,29 @@ impl Workspace {
                 workspace.persisted_recent_navigation_history = recent_navigation_history;
                 workspace.restoring_workspace = true;
             })?;
+
+            // [OHOS PORT BEGIN] Apply the saved dock state before the panels are
+            // added. `add_panel` decides whether a panel opens from
+            // `starts_open`, and a pending state that arrives later is too late:
+            // the dock opens for one frame and the restore closes it again. While
+            // the named panel is missing, `replay_pending_serialized_state` keeps
+            // the state pending and still applies the saved visibility.
+            #[cfg(target_env = "ohos")]
+            {
+                let docks = serialized_workspace.docks.clone();
+                workspace.update_in(cx, |workspace, window, cx| {
+                    for (dock, serialized_dock) in [
+                        (&mut workspace.right_dock, docks.right),
+                        (&mut workspace.left_dock, docks.left),
+                        (&mut workspace.bottom_dock, docks.bottom),
+                    ] {
+                        dock.update(cx, |dock, cx| {
+                            dock.restore_serialized_state(serialized_dock.clone(), window, cx);
+                        });
+                    }
+                })?;
+            }
+            // [OHOS PORT END]
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
 
             let mut center_group = None;
@@ -7973,19 +8006,27 @@ impl Workspace {
                     }
                 }
 
-                let docks = serialized_workspace.docks;
-
-                for (dock, serialized_dock) in [
-                    (&mut workspace.right_dock, docks.right),
-                    (&mut workspace.left_dock, docks.left),
-                    (&mut workspace.bottom_dock, docks.bottom),
-                ]
-                .iter_mut()
+                // [OHOS PORT BEGIN] OHOS applies the saved dock state before the
+                // panels are added (see the top of this function), so replaying it
+                // here would apply the same state a second time. Every other
+                // platform restores it here, as upstream does.
+                #[cfg(not(target_env = "ohos"))]
                 {
-                    dock.update(cx, |dock, cx| {
-                        dock.restore_serialized_state(serialized_dock.clone(), window, cx);
-                    });
+                    let docks = serialized_workspace.docks;
+
+                    for (dock, serialized_dock) in [
+                        (&mut workspace.right_dock, docks.right),
+                        (&mut workspace.left_dock, docks.left),
+                        (&mut workspace.bottom_dock, docks.bottom),
+                    ]
+                    .iter_mut()
+                    {
+                        dock.update(cx, |dock, cx| {
+                            dock.restore_serialized_state(serialized_dock.clone(), window, cx);
+                        });
+                    }
                 }
+                // [OHOS PORT END]
 
                 workspace.restoring_workspace = false;
                 cx.notify();

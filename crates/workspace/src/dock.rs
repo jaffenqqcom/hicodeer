@@ -852,9 +852,23 @@ impl Dock {
         let restored_state_names_panel = false;
         // [OHOS PORT END]
 
+        // [OHOS PORT BEGIN] A saved layout that closed this dock outranks the
+        // panel's `starts_open`. Without this the panel opens for one frame and
+        // the restore closes it again on the next, which reads as the dock
+        // flashing every time a workspace is reopened. The check runs before
+        // `replay_pending_serialized_state`, which may discard the pending state.
+        #[cfg(target_env = "ohos")]
+        let saved_closed = self
+            .restoration
+            .pending()
+            .is_some_and(|serialized| !serialized.visible);
+        #[cfg(not(target_env = "ohos"))]
+        let saved_closed = false;
+        // [OHOS PORT END]
+
         self.replay_pending_serialized_state(window, cx);
 
-        if !restored_state_names_panel && panel.read(cx).starts_open(window, cx) {
+        if !restored_state_names_panel && !saved_closed && panel.read(cx).starts_open(window, cx) {
             self.activate_panel_internal(index, window, cx);
             self.set_open_internal(true, window, cx);
         }

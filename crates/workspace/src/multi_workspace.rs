@@ -1309,6 +1309,15 @@ impl MultiWorkspace {
         self.held[displayed].activated_at = Some(stamp);
 
         if !should_retain_workspaces && !old_active_was_retained {
+            // [OHOS PORT BEGIN] Persist the layout before this workspace goes
+            // away. The debounced save is cancelled inside `detach_workspace`,
+            // which is why a reopened workspace came back with default docks:
+            // `starts_open` opened them and no saved state was left to close
+            // them again.
+            #[cfg(target_env = "ohos")]
+            old_active_workspace.update(cx, |workspace, cx| {
+                workspace.save_layout_now(window, cx);
+            });
             self.detach_workspace(&old_active_workspace, cx);
         }
 

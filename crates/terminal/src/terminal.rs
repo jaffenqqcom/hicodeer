@@ -2196,6 +2196,19 @@ impl Terminal {
 
     ///Resize the terminal and the PTY.
     pub fn set_size(&mut self, new_bounds: TerminalBounds) {
+        // [OHOS PORT BEGIN] A pane that has just adopted a reused view can
+        // report a zero-sized layout for its first frame. `normalize_terminal_bounds`
+        // would clamp that to one cell, reflow the grid and send a 1x1 SIGWINCH,
+        // which the TUI answers by repainting itself small; the next frame then
+        // reflows again and jumps to a different offset. Ignoring the unusable
+        // size keeps the grid untouched until a real one arrives.
+        #[cfg(target_env = "ohos")]
+        {
+            if new_bounds.num_lines() == 0 || new_bounds.num_columns() == 0 {
+                return;
+            }
+        }
+        // [OHOS PORT END]
         let new_bounds = normalize_terminal_bounds(new_bounds);
 
         let old_bounds = self.last_content.terminal_bounds;

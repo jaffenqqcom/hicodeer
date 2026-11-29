@@ -1424,8 +1424,21 @@ impl Element for TerminalElement {
                 // the extra pass is a no-op afterwards.
                 let was_scrolled_to_bottom = self.terminal.read(cx).scrolled_to_bottom();
 
+                // [OHOS PORT BEGIN] A pane that just adopted the Agent terminal
+                // passes through the layout's intermediate sizes while its docks
+                // come back. Forwarding those reflows the TUI to a narrow width
+                // and back, which reads as the content restarting. Hold the sync
+                // until the layout settles.
+                #[cfg(target_env = "ohos")]
+                let defer_size_sync = self.terminal_view.read(cx).resize_is_deferred();
+                #[cfg(not(target_env = "ohos"))]
+                let defer_size_sync = false;
+                // [OHOS PORT END]
+
                 let (hover_tooltip, hover_match) = self.terminal.update(cx, |terminal, cx| {
-                    terminal.set_size(dimensions);
+                    if !defer_size_sync {
+                        terminal.set_size(dimensions);
+                    }
                     terminal.sync(window, cx);
 
                     if bounds.contains(&window.mouse_position())

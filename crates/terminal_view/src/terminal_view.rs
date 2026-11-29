@@ -206,6 +206,10 @@ pub struct TerminalView {
     /// that keeps them in step.
     #[cfg(target_env = "ohos")]
     agent_scroll: AgentScrollState,
+    /// Set when this view is adopted by a new pane; while it is recent, size
+    /// syncs are held back so layout settling does not reach the pty.
+    #[cfg(target_env = "ohos")]
+    attached_at: Option<std::time::Instant>,
     /// `(pane_id, editor)` while the host's inline rename input is open.
     #[cfg(target_env = "ohos")]
     agent_pane_rename: Option<(String, Entity<Editor>)>,
@@ -271,6 +275,25 @@ const AGENT_TERMINAL_ARGUMENT: &str = "agent-tui";
 /// does not inherit the daemon's environment, and the two processes do not
 /// share a home directory, so the path has to travel on the command line.
 const AGENT_TERMINAL_SOCKET_ARGUMENT: &str = "--socket";
+
+/// How long after an Agent terminal is adopted by a new pane its size sync is
+/// held back. Restoring a layout passes through intermediate pane sizes (docks
+/// come back after the centre pane), and forwarding those to the pty makes the
+/// TUI reflow to a narrow width and back. The final size lands within this
+/// window, so holding the sync keeps the grid and the child untouched.
+#[cfg(target_env = "ohos")]
+const AGENT_RESIZE_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The live Agent terminal view, indexed so a restored layout can adopt the
+/// same instance instead of building a plain shell tab in its slot.
+///
+/// Strong: between one workspace releasing the tab and the next one adopting
+/// it there is a window where no pane holds the view, and dropping it there
+/// would kill the pty and end the TUI. This index is that window's owner. It
+/// is cleared by `clear_pinned_title` when the panel actually closes the tab.
+#[cfg(target_env = "ohos")]
+static AGENT_TERMINAL_VIEW: std::sync::Mutex<Option<Entity<TerminalView>>> =
+    std::sync::Mutex::new(None);
 
 /// Whether deploying the Agent terminal moves keyboard focus into it.
 ///
@@ -378,6 +401,12 @@ impl TerminalView {
     /// Gives the tab a title that outranks the shell's own, and makes the tab
     /// refuse to close: the terminal stands for a fixed part of the workspace.
     pub fn set_pinned_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        #[cfg(target_env = "ohos")]
+        if title.as_ref() == AGENT_TERMINAL_TITLE {
+            if let Ok(mut slot) = AGENT_TERMINAL_VIEW.lock() {
+                *slot = Some(cx.entity());
+            }
+        }
         self.pinned_title = Some(title);
         // The Agent terminal's scrollbar is drawn here, so poll the agent
         // server's scroll state instead of using this terminal's own scrollback.
@@ -392,6 +421,22 @@ impl TerminalView {
     /// Whether this is the fixed Agent terminal rather than one the user opened.
     pub fn is_agent_terminal(&self) -> bool {
         self.pinned_title.is_some()
+    }
+
+    /// The Agents TUI this process is showing, whether or not a pane currently
+    /// holds it. Used to carry the same view across a project switch.
+    #[cfg(target_env = "ohos")]
+    pub fn live_agent_terminal_view() -> Option<Entity<Self>> {
+        AGENT_TERMINAL_VIEW.lock().ok()?.clone()
+    }
+
+    /// Releases the index entry. The panel calls this when it closes the Agents
+    /// TUI, so the view can be dropped even if no pane still holds it.
+    #[cfg(target_env = "ohos")]
+    pub fn forget_live_agent_terminal() {
+        if let Ok(mut slot) = AGENT_TERMINAL_VIEW.lock() {
+            *slot = None;
+        }
     }
 
     /// Sends raw bytes to this terminal's pty, as if they had been typed.
@@ -411,6 +456,17 @@ impl TerminalView {
     /// owns it. Users still cannot close it: `is_closable` stays false while the
     /// title is set, and only the Agent panel clears it.
     pub fn clear_pinned_title(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_env = "ohos")]
+        {
+            let closing = cx.entity_id();
+            if let Ok(mut slot) = AGENT_TERMINAL_VIEW.lock()
+                && slot
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == closing)
+            {
+                *slot = None;
+            }
+        }
         self.pinned_title = None;
         cx.notify();
     }
@@ -493,6 +549,8 @@ impl TerminalView {
             quick_input: quick_input_ui::QuickInputState::default(),
             #[cfg(target_env = "ohos")]
             agent_scroll: AgentScrollState::default(),
+            #[cfg(target_env = "ohos")]
+            attached_at: None,
             #[cfg(target_env = "ohos")]
             agent_pane_rename: None,
             _subscriptions: subscriptions,
@@ -1354,6 +1412,37 @@ impl TerminalView {
         self._terminal_subscriptions =
             subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
         self.terminal = terminal;
+    }
+
+    /// Points this view at the workspace that now displays it.
+    ///
+    /// The panel carries an Agent terminal across a project switch instead of
+    /// deploying a new one, so the host it refers to and the subscriptions that
+    /// captured it have to move with it. Re-subscribing is what `set_terminal`
+    /// already does; only the two weak handles and the saved id change.
+    #[cfg(target_env = "ohos")]
+    pub fn attach_to_workspace(
+        &mut self,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: Option<WorkspaceId>,
+        project: WeakEntity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let terminal = self.terminal.clone();
+        self.workspace = workspace;
+        self.project = project;
+        self.workspace_id = workspace_id;
+        self.attached_at = Some(std::time::Instant::now());
+        self.set_terminal(terminal, window, cx);
+    }
+
+    /// Whether a size sync should be skipped because the view was just adopted
+    /// by a new pane and the layout is still settling.
+    #[cfg(target_env = "ohos")]
+    pub(crate) fn resize_is_deferred(&self) -> bool {
+        self.attached_at
+            .is_some_and(|at| at.elapsed() < AGENT_RESIZE_SETTLE_DELAY)
     }
 
     fn rerun_button(&self, task: &TaskState) -> Option<IconButton> {
@@ -2614,6 +2703,25 @@ impl SerializableItem for TerminalView {
         _closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<anyhow::Result<()>>> {
+        // [OHOS PORT BEGIN] The Agent terminal writes only its title: the
+        // restored layout needs a marker telling this record apart from a plain
+        // shell tab, and the title is that marker. Its directory belongs to the
+        // running TUI, not to a restored shell.
+        #[cfg(target_env = "ohos")]
+        if self.is_agent_terminal() {
+            let workspace_id = self.workspace_id?;
+            let db = TerminalDb::global(cx);
+            return Some(cx.background_spawn(async move {
+                db.save_custom_title(
+                    item_id,
+                    workspace_id,
+                    Some(AGENT_TERMINAL_TITLE.to_string()),
+                )
+                .await?;
+                Ok(())
+            }));
+        }
+        // [OHOS PORT END]
         let terminal = self.terminal().read(cx);
         if terminal.task().is_some() {
             return None;
@@ -2645,16 +2753,16 @@ impl SerializableItem for TerminalView {
     }
 
     fn include_in_saved_layout(&self, _cx: &App) -> bool {
-        // The Agent terminal is owned by the Agent panel.
-        //
-        // The panel adds it when the server answers and closes it when the
-        // server goes away, so it must not be part of the saved pane layout: a
-        // restored copy comes back as a plain shell tab with no pinned title,
-        // and the panel then adds its own on top of it, which is one extra tab
-        // on every start.
+        // [OHOS PORT BEGIN] Keep the Agent terminal in the saved layout: the
+        // restore path adopts the live view (`deserialize` below), so the tab is
+        // back in the same pass that rebuilds the pane and never leaves the tab
+        // bar between projects. Desktop keeps the upstream behavior, where a
+        // restored copy would come back as a plain shell tab.
+        #[cfg(not(target_env = "ohos"))]
         if self.is_agent_terminal() {
             return false;
         }
+        // [OHOS PORT END]
         true
     }
 
@@ -2666,6 +2774,40 @@ impl SerializableItem for TerminalView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
+        // [OHOS PORT BEGIN] The Agent terminal is adopted, not rebuilt. The
+        // live view the previous workspace showed is moved into this pane in the
+        // same pass that rebuilds it, so the tab is present the moment the
+        // workspace is activated and never leaves the tab bar.
+        #[cfg(target_env = "ohos")]
+        {
+            let is_agent_record = TerminalDb::global(cx)
+                .get_custom_title(item_id, workspace_id)
+                .log_err()
+                .flatten()
+                .is_some_and(|title| title == AGENT_TERMINAL_TITLE);
+            if is_agent_record {
+                let live = AGENT_TERMINAL_VIEW.lock().ok().and_then(|slot| slot.clone());
+                if let Some(view) = live {
+                    view.update(cx, |view, cx| {
+                        view.attach_to_workspace(
+                            workspace.clone(),
+                            Some(workspace_id),
+                            project.downgrade(),
+                            window,
+                            cx,
+                        );
+                    });
+                    return Task::ready(Ok(view));
+                }
+                // Nothing to adopt: the panel deploys one once the server
+                // answers, exactly as it does on a cold start. The registry's
+                // cleanup removes the leftover record after this pass.
+                return Task::ready(Err(anyhow::anyhow!(
+                    "agent terminal is not live yet; the panel will deploy it"
+                )));
+            }
+        }
+        // [OHOS PORT END]
         window.spawn(cx, async move |cx| {
             let (cwd, custom_title) = cx
                 .update(|_window, cx| {

@@ -53,6 +53,10 @@ pub(crate) struct Space {
     /// `Agent::tab_id`.
     #[cfg(target_env = "ohos")]
     pub active_tab_id: String,
+    /// Directory the space runs in, from the server's worktree info. Lets the
+    /// panel switch the project when the user picks a row of another space.
+    #[cfg(target_env = "ohos")]
+    pub root: Option<std::path::PathBuf>,
     /// Agents and empty tabs in one flat list, in tab order.
     pub entries: Vec<SpaceEntry>,
 }
@@ -118,6 +122,10 @@ pub(crate) struct Agent {
     /// identical in both.
     #[cfg(target_env = "ohos")]
     pub completion_seq: Option<u64>,
+    /// Directory this agent runs in, used to switch projects when its row is
+    /// picked. `None` when neither the agent nor its pane reported one.
+    #[cfg(target_env = "ohos")]
+    pub cwd: Option<std::path::PathBuf>,
     /// `(agent, session value)` as the agent itself reported, when it runs
     /// inside a recognized session. Values only line up with history entries
     /// of the same agent.
@@ -168,6 +176,13 @@ impl Snapshot {
                 focused: flag(entry, "focused"),
                 #[cfg(target_env = "ohos")]
                 active_tab_id: text(entry, "active_tab_id"),
+                #[cfg(target_env = "ohos")]
+                root: entry
+                    .get("worktree")
+                    .and_then(|worktree| worktree.get("checkout_path"))
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from),
                 entries: Vec::new(),
             })
             .collect();
@@ -202,6 +217,12 @@ impl Snapshot {
                     }),
                     launch_pending: flag(entry, "launch_pending"),
                     interactive_ready: flag(entry, "interactive_ready"),
+                    #[cfg(target_env = "ohos")]
+                    cwd: entry
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.get("foreground_cwd").and_then(Value::as_str))
+                        .map(std::path::PathBuf::from),
                 });
         }
 

@@ -726,19 +726,18 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
 
-        async fn add_panel_when_ready(
-            panel_task: impl Future<Output = anyhow::Result<Entity<impl workspace::Panel>>> + 'static,
+        async fn add_panel_when_ready<P: workspace::Panel>(
+            panel_task: impl Future<Output = anyhow::Result<Entity<P>>> + 'static,
             workspace_handle: WeakEntity<Workspace>,
             mut cx: gpui::AsyncWindowContext,
-        ) {
-            if let Some(panel) = panel_task.await.context("failed to load panel").log_err()
-            {
-                workspace_handle
-                    .update_in(&mut cx, |workspace, window, cx| {
-                        workspace.add_panel(panel, window, cx);
-                    })
-                    .log_err();
-            }
+        ) -> Option<Entity<P>> {
+            let panel = panel_task.await.context("failed to load panel").log_err()?;
+            workspace_handle
+                .update_in(&mut cx, |workspace, window, cx| {
+                    workspace.add_panel(panel.clone(), window, cx);
+                })
+                .log_err();
+            Some(panel)
         }
 
         futures::join!(
@@ -755,14 +754,29 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         // panel can restore its own visibility; see
         // `Panel::starts_open_overrides_restore`.
         #[cfg(target_env = "ohos")]
-        {
+        let agent_panel_entity = {
             let agent_panel = AgentPanel::load(workspace_handle.clone(), cx.clone());
-            add_panel_when_ready(agent_panel, workspace_handle.clone(), cx.clone()).await;
-        }
+            add_panel_when_ready(agent_panel, workspace_handle.clone(), cx.clone()).await
+        };
 
         workspace_handle.update(cx, |workspace, cx| {
             workspace.finish_dock_restoration(cx);
         })?;
+
+        // [OHOS PORT BEGIN] Dock sizes are final only after the restoration
+        // above. Adding the reused Agents TUI earlier made its first layout take
+        // the default dock width and then resize to the saved one, which the TUI
+        // answers by reflowing its whole screen.
+        #[cfg(target_env = "ohos")]
+        if let Some(panel) = agent_panel_entity {
+            cx.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.attach_agent_terminal_after_restore(window, cx);
+                });
+            })
+            .log_err();
+        }
+        // [OHOS PORT END]
 
         anyhow::Ok(())
     })

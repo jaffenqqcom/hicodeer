@@ -7,6 +7,8 @@
 //! the server's own status for each agent.
 
 pub mod agent_display;
+#[cfg(target_env = "ohos")]
+mod agent_console;
 mod client;
 pub(crate) mod controller;
 pub mod herdr_settings;
@@ -51,7 +53,7 @@ use ui::{
 #[cfg(target_env = "ohos")]
 use workspace::MultiWorkspace;
 use workspace::{
-    SaveIntent, Workspace,
+    OpenMode, SaveIntent, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
 
@@ -314,6 +316,37 @@ fn workspace_has_agent_terminal(workspace: &Workspace, cx: &App) -> bool {
     })
 }
 
+/// Directory of the space that owns the agent shown in `pane_id`.
+#[cfg(target_env = "ohos")]
+fn space_root_for_pane(spaces: &[Space], pane_id: &str) -> Option<std::path::PathBuf> {
+    spaces.iter().find_map(|space| {
+        let agent = space.agents().find(|agent| agent.pane_id == pane_id)?;
+        // A worktree restore names the repository root outright; otherwise the
+        // pane's own directory is the only source there is.
+        space.root.clone().or_else(|| agent.cwd.clone())
+    })
+}
+
+/// Directory of the space that owns `tab_id`.
+#[cfg(target_env = "ohos")]
+fn space_root_for_tab(spaces: &[Space], tab_id: &str) -> Option<std::path::PathBuf> {
+    spaces.iter().find_map(|space| {
+        let owns = space.active_tab_id == tab_id
+            || space.entries.iter().any(|entry| match entry {
+                SpaceEntry::Agent(agent) => agent.tab_id == tab_id,
+                SpaceEntry::Terminal(terminal) => terminal.tab_id == tab_id,
+            });
+        if !owns {
+            return None;
+        }
+        let entry_cwd = space.entries.iter().find_map(|entry| match entry {
+            SpaceEntry::Agent(agent) if agent.tab_id == tab_id => agent.cwd.clone(),
+            _ => None,
+        });
+        space.root.clone().or(entry_cwd)
+    })
+}
+
 /// Closes every Agent terminal in the workspace, whether its client is still
 /// running or the tab was left behind by a client that already exited.
 fn close_agent_terminals(
@@ -342,6 +375,12 @@ fn close_agent_terminals(
                 .detach_and_log_err(cx);
         });
     }
+    // [OHOS PORT BEGIN] The index holds the view strongly so it survives a
+    // project switch; closing the tab here has to drop that reference too, or
+    // its pty would outlive every path that closes it.
+    #[cfg(target_env = "ohos")]
+    TerminalView::forget_live_agent_terminal();
+    // [OHOS PORT END]
 }
 
 /// A session this panel opened and is hiding from history until the server's
@@ -396,6 +435,11 @@ pub struct AgentPanel {
     /// an entity update also needs a window, and a workspace is not a window's
     /// root entity, so `update_in` on it fails.
     needs_sync: bool,
+    /// Set when the user picked a row, so the reused Agents TUI comes back to
+    /// the front instead of returning as a background tab. A plain project
+    /// switch leaves it behind, which is what a user browsing projects expects.
+    #[cfg(target_env = "ohos")]
+    reveal_terminal_on_attach: bool,
     /// Agent row that was clicked and is waiting for the server to confirm it.
     pending_agent: Option<PendingFocus>,
     /// Space whose label is being edited in place.
@@ -490,10 +534,77 @@ impl AgentPanel {
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
     ) -> anyhow::Result<Entity<Self>> {
+        // [OHOS PORT BEGIN] Reuse the panel the previous workspace showed.
+        // The panel reads the agent server, which is process-wide, so building a
+        // fresh one per project only empties the list for a refresh interval.
+        // The view it drives is kept alive by the same mechanism; see
+        // `sync_agent_terminal`.
+        #[cfg(target_env = "ohos")]
+        {
+            let reused = cx.update(|_window, cx| {
+                let panel = agent_console::AgentConsole::panel(cx)?.upgrade()?;
+                panel.update(cx, |panel, cx| {
+                    panel.attach_to_workspace(workspace.clone(), cx)
+                });
+                Some(panel)
+            })?;
+            if let Some(panel) = reused {
+                return Ok(panel);
+            }
+        }
+        // [OHOS PORT END]
+
         workspace.update_in(&mut cx, |workspace, _window, cx| {
             let fs = workspace.app_state().fs.clone();
-            cx.new(|cx| Self::new(workspace, fs, cx))
+            let panel = cx.new(|cx| Self::new(workspace, fs, cx));
+            #[cfg(target_env = "ohos")]
+            agent_console::AgentConsole::set_panel(cx, panel.downgrade());
+            panel
         })
+    }
+
+    /// Points an existing panel at the workspace that now displays it. The
+    /// panel keeps its data and its refresh loop; only the host handle moves.
+    #[cfg(target_env = "ohos")]
+    fn attach_to_workspace(&mut self, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) {
+        self.workspace = workspace;
+        // The new workspace has no Agent tab yet; the next refresh adds the
+        // view this panel already owns back into it.
+        self.needs_sync = true;
+        cx.notify();
+    }
+
+    /// Puts the reused Agents TUI into the current workspace once its dock
+    /// layout is final.
+    ///
+    /// Adding it earlier makes the pane lay out at the default dock width and
+    /// then resize to the saved one; the TUI answers that resize by reflowing
+    /// its whole screen. The layout is restored by `finish_dock_restoration`,
+    /// so the caller runs this right after it.
+    #[cfg(target_env = "ohos")]
+    pub fn attach_agent_terminal_after_restore(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = TerminalView::live_agent_terminal_view() else {
+            return;
+        };
+        if !view.read(cx).is_agent_terminal() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let reveal = self.reveal_terminal_on_attach;
+        self.reveal_terminal_on_attach = false;
+        workspace.update(cx, |workspace, cx| {
+            let pane = workspace.active_pane().clone();
+            pane.update(cx, |pane, cx| {
+                pane.add_item_inner(Box::new(view), false, reveal, reveal, Some(0), window, cx);
+            });
+        });
+        self.needs_sync = false;
     }
 
     pub fn new(workspace: &Workspace, fs: Arc<dyn Fs>, cx: &mut Context<Self>) -> Self {
@@ -525,6 +636,8 @@ impl AgentPanel {
             wanted: false,
             deployed_agent_token: None,
             needs_sync: false,
+            #[cfg(target_env = "ohos")]
+            reveal_terminal_on_attach: false,
             pending_agent: None,
             renaming: None,
             rename_editor: None,
@@ -954,9 +1067,53 @@ impl AgentPanel {
             return;
         }
 
-        if !self.wanted || present {
+        if !self.wanted {
             return;
         }
+
+        if present {
+            // [OHOS PORT BEGIN] The tab is already here, so nothing is waiting to
+            // be revealed by a later attach.
+            #[cfg(target_env = "ohos")]
+            {
+                self.reveal_terminal_on_attach = false;
+            }
+            // [OHOS PORT END]
+            return;
+        }
+
+        // [OHOS PORT BEGIN] The TUI outlives a project switch. When this
+        // workspace has no Agent tab but the previous one left a live view
+        // behind, put that view back instead of deploying a second client.
+        // `owned_by_current_daemon` already rejects a view left over from a
+        // replaced daemon, which would have no socket left to talk to.
+        #[cfg(target_env = "ohos")]
+        if owned_by_current_daemon
+            && let Some(view) = TerminalView::live_agent_terminal_view()
+            && view.read(cx).is_agent_terminal()
+        {
+            self.needs_sync = false;
+            self.last_deploy_attempt = Some(std::time::Instant::now());
+            workspace.update(cx, |workspace, cx| {
+                let host = workspace.weak_handle();
+                let workspace_id = workspace.database_id();
+                let project = workspace.project().downgrade();
+                view.update(cx, |view, cx| {
+                    view.attach_to_workspace(host, workspace_id, project, window, cx);
+                });
+                // A row the user picked brings the TUI to the front, since that
+                // is what they asked to look at. A plain project switch leaves
+                // it behind, so the target project's own tab stays in front.
+                let reveal = self.reveal_terminal_on_attach;
+                self.reveal_terminal_on_attach = false;
+                let pane = workspace.active_pane().clone();
+                pane.update(cx, |pane, cx| {
+                    pane.add_item_inner(Box::new(view), false, reveal, reveal, Some(0), window, cx);
+                });
+            });
+            return;
+        }
+        // [OHOS PORT END]
 
         let Some(control) = control else {
             return;
@@ -987,9 +1144,27 @@ impl AgentPanel {
             // itself before adding the replacement; otherwise the pane would
             // hold two Agent terminals and only the new one would be live.
             close_agent_terminals(workspace, window, cx);
-            TerminalView::deploy_agent_terminal(workspace, control.socket_path, window, cx)
-                .detach_and_log_err(cx);
         });
+        let deploy = workspace.update(cx, |workspace, cx| {
+            TerminalView::deploy_agent_terminal(workspace, control.socket_path, window, cx)
+        });
+        // [OHOS PORT BEGIN] A failed deploy must not hold the retry window. The
+        // token above is written before the deploy runs, and while it matches
+        // the daemon the next attempt is gated for DEPLOY_SETTLE_TIMEOUT (15s).
+        // On start-up the first attempt often loses its terminal to the pane
+        // that is still restoring, so the TUI showed up fifteen seconds late.
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = deploy.await {
+                log::warn!("agent panel: deploying the Agents TUI failed: {err:?}");
+                this.update(cx, |panel, _cx| {
+                    panel.deployed_agent_token = None;
+                    panel.needs_sync = true;
+                })
+                .ok();
+            }
+        })
+        .detach();
+        // [OHOS PORT END]
     }
 
     /// Creates a space and focuses it, the way the server's own `new` entry does.
@@ -1073,10 +1248,76 @@ impl AgentPanel {
         .detach();
     }
 
+    /// Walks up to the nearest directory holding `.git`, so a row whose shell
+    /// sits in a subdirectory still opens the repository, not that subdirectory.
+    #[cfg(target_env = "ohos")]
+    fn project_root_for(path: &std::path::Path) -> std::path::PathBuf {
+        let mut current = path;
+        loop {
+            if current.join(".git").exists() {
+                return current.to_path_buf();
+            }
+            match current.parent() {
+                Some(parent) if parent != current => current = parent,
+                _ => return path.to_path_buf(),
+            }
+        }
+    }
+
+    /// Opens the project the chosen row belongs to, when it differs from the
+    /// one in front.
+    ///
+    /// The agent server keeps its own spaces; the editor has to follow the row
+    /// the user picked, or the tree and the terminal show different projects.
+    /// The switch reuses this panel and its terminal (see `sync_agent_terminal`),
+    /// so the list and the TUI survive it.
+    #[cfg(target_env = "ohos")]
+    fn switch_project_to(
+        &mut self,
+        root: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A row that does not lead to a switch leaves nothing to reveal later,
+        // so the flag must not outlive this call and bring the TUI to the front
+        // on the next, unrelated project switch.
+        let Some(root) = root else {
+            self.reveal_terminal_on_attach = false;
+            return;
+        };
+        let root = Self::project_root_for(&root);
+        let Some(workspace) = self.workspace.upgrade() else {
+            self.reveal_terminal_on_attach = false;
+            return;
+        };
+        let target = root.to_string_lossy().to_string();
+        let project = workspace.read(cx).project().clone();
+        let open_worktrees: Vec<String> = project
+            .read(cx)
+            .worktrees(cx)
+            .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().to_string())
+            .collect();
+        if open_worktrees.iter().any(|open| open == &target) {
+            self.reveal_terminal_on_attach = false;
+            return;
+        }
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .open_workspace_for_paths(OpenMode::Activate, vec![root], window, cx)
+                .detach_and_log_err(cx);
+        });
+    }
+
     /// Focuses one agent's pane, which also switches the space and tab it lives
     /// in. The row is claimed so the highlight moves on the click, not a refresh
     /// later.
     fn focus_agent(&mut self, pane_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_env = "ohos")]
+        {
+            self.reveal_terminal_on_attach = true;
+            let root = space_root_for_pane(&self.spaces, &pane_id);
+            self.switch_project_to(root, window, cx);
+        }
         // Both ways of opening an agent -- its row and the notification toast
         // -- come through here, so this is the one place the mark is cleared.
         #[cfg(target_env = "ohos")]
@@ -2933,6 +3174,12 @@ impl AgentPanel {
     /// Brings one tab to the front, revealing the Agent terminal so the switch
     /// is visible.
     fn focus_tab_entry(&mut self, tab_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_env = "ohos")]
+        {
+            self.reveal_terminal_on_attach = true;
+            let root = space_root_for_tab(&self.spaces, &tab_id);
+            self.switch_project_to(root, window, cx);
+        }
         self.reveal_agent_terminal(window, cx);
         cx.spawn(async move |_this, cx| {
             if let Err(err) = cx

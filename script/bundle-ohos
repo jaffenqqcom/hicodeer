@@ -996,7 +996,10 @@ arkts_revision_from_lock() {
 # Directory cargo checked that revision out to; fails when cargo never fetched it.
 arkts_checkout_dir() {
   local short="${1:0:7}" dir
-  for dir in "$CARGO_GIT_CHECKOUTS"/openharmony-ability-zed-*/"$short"; do
+  # The repository name carries the fork suffix and changes whenever the dependency moves to
+  # another fork, so the glob covers every checkout of an openharmony-ability repository rather
+  # than naming one of them; the native_ability check below rejects anything unrelated.
+  for dir in "$CARGO_GIT_CHECKOUTS"/openharmony-ability-*/"$short"; do
     if [ -d "$dir/native_ability" ]; then
       printf '%s\n' "$dir"
       return 0
@@ -1042,7 +1045,7 @@ sync_arkts_sources() {
     if ! checkout="$(arkts_checkout_dir "$revision")"; then
       echo "[hicodeer-ohos-build] ERROR: cargo checkout for openharmony-ability not found" >&2
       echo "  revision: $short" >&2
-      echo "  expected: $CARGO_GIT_CHECKOUTS/openharmony-ability-zed-*/$short" >&2
+      echo "  expected: $CARGO_GIT_CHECKOUTS/openharmony-ability-*/$short" >&2
       return 1
     fi
   fi

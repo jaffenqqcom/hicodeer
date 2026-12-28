@@ -132,6 +132,18 @@ pub(crate) enum Component<'a> {
     Normal(&'a OsStr),
 }
 
+impl<'a> Component<'a> {
+    pub fn as_os_str(&self, path_style: PathStyle) -> &'a OsStr {
+        match self {
+            Component::Prefix(p) => p.raw,
+            Component::RootDir => OsStr::new(path_style.primary_separator()),
+            Component::CurDir => OsStr::new("."),
+            Component::ParentDir => OsStr::new(".."),
+            Component::Normal(path) => path,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Components<'a> {
     path_style: PathStyle,
@@ -248,7 +260,7 @@ impl<'a> Components<'a> {
         unsafe { Path::new(OsStr::from_encoded_bytes_unchecked(comps.path)) }
     }
 
-    fn has_root(&self) -> bool {
+    pub(crate) fn has_root(&self) -> bool {
         if self.has_physical_root {
             return true;
         }
@@ -260,6 +272,10 @@ impl<'a> Components<'a> {
             }
         }
         false
+    }
+
+    pub(crate) fn has_prefix(&self) -> bool {
+        self.prefix.is_some()
     }
 
     fn include_cur_dir(&self) -> bool {

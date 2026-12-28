@@ -1342,6 +1342,32 @@ pub enum RemoteConnectionOptions {
 }
 
 impl RemoteConnectionOptions {
+    /// The connection key prefix used in created worktree registry.
+    pub fn host_key(&self) -> String {
+        match self {
+            RemoteConnectionOptions::Ssh(options) => format!(
+                "ssh:{}@{}:{}",
+                options.username.as_deref().unwrap_or_default(),
+                options.host.to_string(),
+                options
+                    .port
+                    .map(|port| port.to_string())
+                    .unwrap_or_default()
+            ),
+            RemoteConnectionOptions::Wsl(options) => format!(
+                "wsl:{}@{}",
+                options.user.as_deref().unwrap_or_default(),
+                options.distro_name
+            ),
+            RemoteConnectionOptions::Docker(options) => format!(
+                "docker:{}@{}:{}",
+                options.remote_user, options.name, options.container_id
+            ),
+            #[cfg(any(test, feature = "test-support"))]
+            RemoteConnectionOptions::Mock(options) => format!("mock:{}", options.id),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         match self {
             RemoteConnectionOptions::Ssh(opts) => opts

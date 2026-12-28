@@ -207,6 +207,8 @@ pub struct Snapshot {
     entries_by_id: SumTree<PathEntry>,
     root_repo_common_dir: Option<Arc<SanitizedPath>>,
     root_repo_is_linked_worktree: bool,
+    root_repo_work_directory: Option<Arc<SanitizedPath>>,
+    root_repo_source_common_dir: Option<Arc<SanitizedPath>>,
 
     /// A number that increases every time the worktree begins scanning
     /// a set of paths from the filesystem. This scanning could be caused
@@ -418,6 +420,8 @@ struct LocalRepositoryEntry {
     /// `common_dir_abs_path`. For a submodule or worktree, this is some subdirectory of the
     /// commondir like `/project/.git/modules/foo`.
     repository_dir_abs_path: Arc<Path>,
+    /// For a Delta clone, the common dir of the source repository this clone derives from.
+    source_common_dir_abs_path: Option<Arc<Path>>,
 }
 
 impl sum_tree::Item for LocalRepositoryEntry {
@@ -527,18 +531,10 @@ impl Worktree {
             None
         };
 
-        let (root_repo_common_dir, root_repo_is_linked_worktree) = if visible {
-            discover_root_repo_metadata(&abs_path, fs.as_ref())
-                .await
-                .map(|(common_dir, is_linked_worktree)| {
-                    (
-                        Some(SanitizedPath::from_arc(common_dir)),
-                        is_linked_worktree,
-                    )
-                })
-                .unwrap_or((None, false))
+        let root_repo_metadata = if visible {
+            discover_confirmed_root_repo_metadata(&abs_path, fs.as_ref()).await
         } else {
-            (None, false)
+            None
         };
         Ok(cx.new(move |cx: &mut Context<Worktree>| {
             let mut snapshot = LocalSnapshot {
@@ -560,8 +556,13 @@ impl Worktree {
                 ),
                 root_file_handle,
             };
-            snapshot.root_repo_common_dir = root_repo_common_dir;
-            snapshot.root_repo_is_linked_worktree = root_repo_is_linked_worktree;
+            if let Some(metadata) = root_repo_metadata {
+                snapshot.root_repo_common_dir = Some(SanitizedPath::from_arc(metadata.common_dir));
+                snapshot.root_repo_is_linked_worktree = metadata.is_linked_worktree;
+                snapshot.root_repo_work_directory = Some(snapshot.abs_path.clone());
+                snapshot.root_repo_source_common_dir =
+                    metadata.source_common_dir.map(SanitizedPath::from_arc);
+            }
 
             let worktree_id = snapshot.id();
             let settings_location = Some(SettingsLocation {
@@ -1463,26 +1464,38 @@ impl LocalWorktree {
     ) {
         let repo_changes = self.changed_repos(&self.snapshot, &mut new_snapshot);
 
-        if let Some((common_dir, is_linked_worktree)) = new_snapshot
-            .local_repo_for_work_directory_path(RelPath::empty())
-            .map(|repo| {
-                (
-                    SanitizedPath::from_arc(repo.common_dir_abs_path.clone()),
-                    repo.repository_dir_abs_path != repo.common_dir_abs_path,
-                )
-            })
+        if let Some((common_dir, is_linked_worktree, work_directory, source_common_dir)) =
+            new_snapshot
+                .local_repo_for_work_directory_path(RelPath::empty())
+                .map(|repo| {
+                    (
+                        SanitizedPath::from_arc(repo.common_dir_abs_path.clone()),
+                        repo.repository_dir_abs_path != repo.common_dir_abs_path,
+                        SanitizedPath::from_arc(repo.work_directory_abs_path.clone()),
+                        repo.source_common_dir_abs_path
+                            .clone()
+                            .map(SanitizedPath::from_arc),
+                    )
+                })
         {
             new_snapshot.root_repo_common_dir = Some(common_dir);
             new_snapshot.root_repo_is_linked_worktree = is_linked_worktree;
+            new_snapshot.root_repo_work_directory = Some(work_directory);
+            new_snapshot.root_repo_source_common_dir = source_common_dir;
         } else {
             new_snapshot.root_repo_common_dir = None;
             new_snapshot.root_repo_is_linked_worktree = false;
+            new_snapshot.root_repo_work_directory = None;
+            new_snapshot.root_repo_source_common_dir = None;
         }
 
         let root_repo_metadata_changed = self.snapshot.root_repo_common_dir
             != new_snapshot.root_repo_common_dir
             || self.snapshot.root_repo_is_linked_worktree
-                != new_snapshot.root_repo_is_linked_worktree;
+                != new_snapshot.root_repo_is_linked_worktree
+            || self.snapshot.root_repo_work_directory != new_snapshot.root_repo_work_directory
+            || self.snapshot.root_repo_source_common_dir
+                != new_snapshot.root_repo_source_common_dir;
         let old_root_repo_common_dir =
             root_repo_metadata_changed.then(|| self.snapshot.root_repo_common_dir.clone());
         self.snapshot = new_snapshot;
@@ -2587,6 +2600,8 @@ impl Snapshot {
             entries_by_id: Default::default(),
             root_repo_common_dir: None,
             root_repo_is_linked_worktree: false,
+            root_repo_work_directory: None,
+            root_repo_source_common_dir: None,
             scan_id: 1,
             completed_scan_id: 0,
         }
@@ -2620,6 +2635,18 @@ impl Snapshot {
 
     pub fn root_repo_is_linked_worktree(&self) -> bool {
         self.root_repo_is_linked_worktree
+    }
+
+    pub fn root_repo_work_directory(&self) -> Option<&Arc<Path>> {
+        self.root_repo_work_directory
+            .as_ref()
+            .map(SanitizedPath::cast_arc_ref)
+    }
+
+    pub fn root_repo_source_common_dir(&self) -> Option<&Arc<Path>> {
+        self.root_repo_source_common_dir
+            .as_ref()
+            .map(SanitizedPath::cast_arc_ref)
     }
 
     fn build_initial_update(&self, project_id: u64, worktree_id: u64) -> proto::UpdateWorktree {
@@ -2793,10 +2820,13 @@ impl Snapshot {
             Some(dir) => {
                 self.root_repo_common_dir = Some(dir);
                 self.root_repo_is_linked_worktree = update.root_repo_is_linked_worktree;
+                self.root_repo_work_directory = Some(self.abs_path.clone());
             }
             None if update.is_last_update => {
                 self.root_repo_common_dir = None;
                 self.root_repo_is_linked_worktree = false;
+                self.root_repo_work_directory = None;
+                self.root_repo_source_common_dir = None;
             }
             None => {}
         }
@@ -3680,6 +3710,39 @@ impl BackgroundScannerState {
         }
 
         let work_directory_id = work_dir_entry.id;
+        let source_common_dir_abs_path = if work_directory.path_key().0.is_empty() {
+            let startup_source_common_dir_abs_path =
+                self.snapshot.root_repo_source_common_dir.take();
+            match discover_delta_source_common_dir(&common_dir_abs_path, fs).await {
+                Ok(source_common_dir_abs_path) => source_common_dir_abs_path,
+                Err(error) => {
+                    log::error!("{error:#}");
+                    source_common_dir_after_failed_discovery(
+                        self.snapshot.git_repositories.get(&work_directory_id).map(
+                            |existing_repository| {
+                                (
+                                    existing_repository.common_dir_abs_path.as_ref(),
+                                    existing_repository.source_common_dir_abs_path.as_ref(),
+                                )
+                            },
+                        ),
+                        self.snapshot
+                            .root_repo_common_dir()
+                            .map(|root_common_dir_abs_path| {
+                                (
+                                    root_common_dir_abs_path.as_ref(),
+                                    startup_source_common_dir_abs_path
+                                        .as_ref()
+                                        .map(SanitizedPath::cast_arc_ref),
+                                )
+                            }),
+                        &common_dir_abs_path,
+                    )
+                }
+            }
+        } else {
+            None
+        };
 
         // A repository can be re-inserted when its `.git` entry is re-discovered, e.g.
         // during a watcher-forced rescan. Carry the existing `git_dir_scan_id` forward
@@ -3706,6 +3769,7 @@ impl BackgroundScannerState {
             dot_git_abs_path,
             common_dir_abs_path,
             repository_dir_abs_path,
+            source_common_dir_abs_path,
         };
 
         self.snapshot
@@ -3913,6 +3977,7 @@ impl language::File for File {
             mtime: self.disk_state.mtime().map(|time| time.into()),
             is_deleted: self.disk_state.is_deleted(),
             is_historic: matches!(self.disk_state, DiskState::Historic { .. }),
+            is_private: self.is_private,
         }
     }
 
@@ -7260,6 +7325,200 @@ async fn discover_root_repo_metadata(
     let (repository_dir, common_dir) = discover_git_paths(&dot_git_path, fs).await;
     let is_linked_worktree = repository_dir != common_dir;
     Some((common_dir, is_linked_worktree))
+}
+
+pub fn is_submodule_git_dir(git_dir: &Path) -> bool {
+    let mut previous_was_git_dir = false;
+    for component in git_dir.components() {
+        if let std::path::Component::Normal(name) = component {
+            if previous_was_git_dir && name == std::ffi::OsStr::new("modules") {
+                return true;
+            }
+            previous_was_git_dir = name.to_string_lossy().ends_with(".git");
+        } else {
+            previous_was_git_dir = false;
+        }
+    }
+    false
+}
+
+async fn discover_delta_source_common_dir(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<Arc<Path>>> {
+    read_delta_source_common_dir(common_dir_abs_path, fs)
+        .await
+        .with_context(|| format!("discovering the Delta source of {common_dir_abs_path:?}"))
+}
+
+async fn read_delta_source_common_dir(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<Arc<Path>>> {
+    if !is_delta_clone(common_dir_abs_path, fs).await? {
+        return Ok(None);
+    }
+    let alternates_abs_path = common_dir_abs_path.join(OBJECTS_ALTERNATES);
+    let Some(alternates) = load_bytes_if_exists(&alternates_abs_path, fs).await? else {
+        return Ok(None);
+    };
+    let first_alternate = alternates
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let Some(source_common_dir) = std::str::from_utf8(first_alternate)
+        .inspect_err(|error| {
+            log::debug!("ignoring the first alternate in {alternates_abs_path:?}: {error}")
+        })
+        .ok()
+        .and_then(|first_alternate| {
+            alternate_source_common_dir(first_alternate.trim_end_matches('\r'))
+        })
+    else {
+        return Ok(None);
+    };
+    let canonical_source_common_dir = canonicalize_existing_prefix(source_common_dir, fs).await?;
+    if is_submodule_git_dir(&canonical_source_common_dir)
+        || is_delta_clone(&canonical_source_common_dir, fs).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::from(canonical_source_common_dir)))
+}
+
+pub struct RootRepoMetadata {
+    pub repository_dir: Arc<Path>,
+    pub common_dir: Arc<Path>,
+    pub is_linked_worktree: bool,
+    pub source_common_dir: Option<Arc<Path>>,
+}
+
+pub async fn discover_confirmed_root_repo_metadata(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Option<RootRepoMetadata> {
+    read_root_repo_metadata(root_abs_path, fs)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn read_root_repo_metadata(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<RootRepoMetadata>> {
+    let dot_git_abs_path = Arc::<Path>::from(root_abs_path.join(DOT_GIT));
+    let Some(dot_git_metadata) = fs.metadata(&dot_git_abs_path).await? else {
+        return Ok(None);
+    };
+    let (repository_dir, common_dir) = if dot_git_metadata.is_dir {
+        (dot_git_abs_path.clone(), dot_git_abs_path)
+    } else {
+        anyhow::ensure!(
+            fs.is_file(&dot_git_abs_path).await,
+            "{dot_git_abs_path:?} is not a regular file"
+        );
+        let gitfile = fs.load(&dot_git_abs_path).await?;
+        let repository_dir = resolve_gitfile_path(&dot_git_abs_path, parse_gitfile(&gitfile)?);
+        let repository_dir = Arc::<Path>::from(fs.canonicalize(&repository_dir).await?);
+        let commondir = if is_submodule_git_dir(&repository_dir) {
+            None
+        } else {
+            load_bytes_if_exists(&repository_dir.join("commondir"), fs).await?
+        };
+        let common_dir = match commondir {
+            Some(commondir) => {
+                let common_dir =
+                    resolve_commondir_path(&repository_dir, std::str::from_utf8(&commondir)?);
+                fs.canonicalize(&common_dir).await?.into()
+            }
+            None => repository_dir.clone(),
+        };
+        (repository_dir, common_dir)
+    };
+    let source_common_dir = discover_delta_source_common_dir(&common_dir, fs)
+        .await
+        .log_err()
+        .flatten();
+    Ok(Some(RootRepoMetadata {
+        is_linked_worktree: repository_dir != common_dir,
+        repository_dir,
+        common_dir,
+        source_common_dir,
+    }))
+}
+
+const DELTA_CHECKOUT_MARKER: &str = "delta/copy-baseline";
+const OBJECTS_ALTERNATES: &str = "objects/info/alternates";
+
+fn source_common_dir_after_failed_discovery(
+    existing_repository: Option<(&Path, Option<&Arc<Path>>)>,
+    root_repository: Option<(&Path, Option<&Arc<Path>>)>,
+    common_dir_abs_path: &Path,
+) -> Option<Arc<Path>> {
+    let (known_common_dir_abs_path, known_source_common_dir_abs_path) =
+        existing_repository.or(root_repository)?;
+    if known_common_dir_abs_path != common_dir_abs_path {
+        return None;
+    }
+    known_source_common_dir_abs_path.cloned()
+}
+
+fn may_be_delta_clone(common_dir_abs_path: &Path) -> bool {
+    common_dir_abs_path.file_name() != Some(OsStr::new(DOT_GIT))
+        && !is_submodule_git_dir(common_dir_abs_path)
+}
+
+async fn is_delta_clone(common_dir_abs_path: &Path, fs: &dyn Fs) -> Result<bool> {
+    Ok(may_be_delta_clone(common_dir_abs_path)
+        && fs
+            .metadata(&common_dir_abs_path.join(DELTA_CHECKOUT_MARKER))
+            .await?
+            .is_some())
+}
+
+fn alternate_source_common_dir(alternate: &str) -> Option<&Path> {
+    let source_objects_dir = Path::new(alternate);
+    if !source_objects_dir.is_absolute()
+        || source_objects_dir.file_name() != Some(OsStr::new(OBJECTS_DIR))
+    {
+        return None;
+    }
+    source_objects_dir.parent()
+}
+
+async fn canonicalize_existing_prefix(abs_path: &Path, fs: &dyn Fs) -> Result<PathBuf> {
+    for ancestor in abs_path.ancestors() {
+        if fs.metadata(ancestor).await?.is_none() {
+            continue;
+        }
+        let canonical_ancestor = fs.canonicalize(ancestor).await?;
+        return Ok(match abs_path.strip_prefix(ancestor) {
+            Ok(suffix) if !suffix.as_os_str().is_empty() => canonical_ancestor.join(suffix),
+            _ => canonical_ancestor,
+        });
+    }
+    Ok(abs_path.to_path_buf())
+}
+
+async fn load_bytes_if_exists(abs_path: &Path, fs: &dyn Fs) -> Result<Option<Vec<u8>>> {
+    if fs.metadata(abs_path).await.ok().flatten().is_some()
+        && !fs.is_file(abs_path).await
+        && fs.canonicalize(abs_path).await.is_ok()
+    {
+        anyhow::bail!("{abs_path:?} is not a regular file");
+    }
+    match fs.load_bytes(abs_path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<Path>, Arc<Path>) {

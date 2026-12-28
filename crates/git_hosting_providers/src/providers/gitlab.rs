@@ -16,14 +16,16 @@ use git::{
     PullRequest, RemoteUrl,
 };
 
-fn merge_request_number_regex() -> &'static Regex {
-    static MERGE_REQUEST_NUMBER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-        // Matches GitLab MR references:
-        // - "(!123)" at the end of line (squash merge pattern)
-        // - "See merge request group/project!123" (standard merge commit)
-        Regex::new(r"(?:\(!(\d+)\)$|See merge request [^\s]+!(\d+))").unwrap()
-    });
-    &MERGE_REQUEST_NUMBER_REGEX
+fn merge_commit_reference_regex() -> &'static Regex {
+    static MERGE_COMMIT_REFERENCE_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"See merge request [^\s]+!(\d+)").unwrap());
+    &MERGE_COMMIT_REFERENCE_REGEX
+}
+
+fn squash_commit_reference_regex() -> &'static Regex {
+    static SQUASH_COMMIT_REFERENCE_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\(!(\d+)\)$").unwrap());
+    &SQUASH_COMMIT_REFERENCE_REGEX
 }
 
 use crate::get_host_from_git_remote_url;
@@ -63,7 +65,7 @@ impl Gitlab {
         }
 
         // TODO: detecting self hosted instances by checking whether "gitlab" is in the url or not
-        // is not very reliable. See https://github.com/zed-industries/zed/issues/26393 for more
+        // is not very reliable. See https://github.com/example-org/example-repo/issues/26393 for more
         // information.
         if !host.contains("gitlab") {
             bail!("not a GitLab URL");
@@ -242,15 +244,13 @@ impl GitHostingProvider for Gitlab {
     }
 
     fn extract_pull_request(&self, remote: &ParsedGitRemote, message: &str) -> Option<PullRequest> {
-        // Check commit message for GitLab MR references
-        let capture = merge_request_number_regex().captures(message)?;
-        // The regex has two capture groups - one for "(!123)" pattern, one for "See merge request" pattern
-        let number = capture
-            .get(1)
-            .or_else(|| capture.get(2))?
-            .as_str()
-            .parse::<u32>()
-            .ok()?;
+        // A merge commit's "See merge request" trailer can appear anywhere in the
+        // message, but the "(!123)" squash suffix only counts on the subject line:
+        // a commit body may mention other merge requests.
+        let capture = merge_commit_reference_regex()
+            .captures(message)
+            .or_else(|| squash_commit_reference_regex().captures(message.lines().next()?))?;
+        let number = capture.get(1)?.as_str().parse::<u32>().ok()?;
 
         let mut url = self.base_url();
         let path = format!(
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn test_invalid_self_hosted_remote_url() {
-        let remote_url = "https://gitlab.com/zed-industries/zed.git";
+        let remote_url = "https://gitlab.com/example-org/example-repo.git";
         let gitlab = Gitlab::from_remote_url(remote_url);
         assert!(gitlab.is_err());
     }
@@ -314,14 +314,14 @@ mod tests {
     #[test]
     fn test_parse_remote_url_given_ssh_url() {
         let parsed_remote = Gitlab::public_instance()
-            .parse_remote_url("git@gitlab.com:zed-industries/zed.git")
+            .parse_remote_url("git@gitlab.com:example-org/example-repo.git")
             .unwrap();
 
         assert_eq!(
             parsed_remote,
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             }
         );
     }
@@ -329,21 +329,21 @@ mod tests {
     #[test]
     fn test_parse_remote_url_given_https_url() {
         let parsed_remote = Gitlab::public_instance()
-            .parse_remote_url("https://gitlab.com/zed-industries/zed.git")
+            .parse_remote_url("https://gitlab.com/example-org/example-repo.git")
             .unwrap();
 
         assert_eq!(
             parsed_remote,
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             }
         );
     }
 
     #[test]
     fn test_parse_remote_url_given_self_hosted_ssh_url() {
-        let remote_url = "git@gitlab.my-enterprise.com:zed-industries/zed.git";
+        let remote_url = "git@gitlab.my-enterprise.com:example-org/example-repo.git";
 
         let parsed_remote = Gitlab::from_remote_url(remote_url)
             .unwrap()
@@ -353,15 +353,15 @@ mod tests {
         assert_eq!(
             parsed_remote,
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             }
         );
     }
 
     #[test]
     fn test_parse_remote_url_given_self_hosted_https_url_with_subgroup() {
-        let remote_url = "https://gitlab.my-enterprise.com/group/subgroup/zed.git";
+        let remote_url = "https://gitlab.my-enterprise.com/group/subgroup/example-repo.git";
         let parsed_remote = Gitlab::from_remote_url(remote_url)
             .unwrap()
             .parse_remote_url(remote_url)
@@ -371,7 +371,7 @@ mod tests {
             parsed_remote,
             ParsedGitRemote {
                 owner: "group/subgroup".into(),
-                repo: "zed".into(),
+                repo: "example-repo".into(),
             }
         );
     }
@@ -380,8 +380,8 @@ mod tests {
     fn test_build_gitlab_permalink() {
         let permalink = Gitlab::public_instance().build_permalink(
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             },
             BuildPermalinkParams::new(
                 "e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7",
@@ -390,7 +390,7 @@ mod tests {
             ),
         );
 
-        let expected_url = "https://gitlab.com/zed-industries/zed/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs";
+        let expected_url = "https://gitlab.com/example-org/example-repo/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs";
         assert_eq!(permalink.to_string(), expected_url.to_string())
     }
 
@@ -398,8 +398,8 @@ mod tests {
     fn test_build_gitlab_permalink_with_single_line_selection() {
         let permalink = Gitlab::public_instance().build_permalink(
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             },
             BuildPermalinkParams::new(
                 "e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7",
@@ -408,7 +408,7 @@ mod tests {
             ),
         );
 
-        let expected_url = "https://gitlab.com/zed-industries/zed/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs#L7";
+        let expected_url = "https://gitlab.com/example-org/example-repo/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs#L7";
         assert_eq!(permalink.to_string(), expected_url.to_string())
     }
 
@@ -416,8 +416,8 @@ mod tests {
     fn test_build_gitlab_permalink_with_multi_line_selection() {
         let permalink = Gitlab::public_instance().build_permalink(
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             },
             BuildPermalinkParams::new(
                 "e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7",
@@ -426,15 +426,15 @@ mod tests {
             ),
         );
 
-        let expected_url = "https://gitlab.com/zed-industries/zed/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs#L24-48";
+        let expected_url = "https://gitlab.com/example-org/example-repo/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs#L24-48";
         assert_eq!(permalink.to_string(), expected_url.to_string())
     }
 
     #[test]
     fn test_build_gitlab_create_pr_url() {
         let remote = ParsedGitRemote {
-            owner: "zed-industries".into(),
-            repo: "zed".into(),
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
         };
 
         let provider = Gitlab::public_instance();
@@ -445,19 +445,19 @@ mod tests {
 
         assert_eq!(
             url.as_str(),
-            "https://gitlab.com/zed-industries/zed/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature%2Fcool%20stuff"
+            "https://gitlab.com/example-org/example-repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature%2Fcool%20stuff"
         );
     }
 
     #[test]
     fn test_build_gitlab_self_hosted_permalink_from_ssh_url() {
         let gitlab =
-            Gitlab::from_remote_url("git@gitlab.some-enterprise.com:zed-industries/zed.git")
+            Gitlab::from_remote_url("git@gitlab.some-enterprise.com:example-org/example-repo.git")
                 .unwrap();
         let permalink = gitlab.build_permalink(
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             },
             BuildPermalinkParams::new(
                 "e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7",
@@ -466,36 +466,36 @@ mod tests {
             ),
         );
 
-        let expected_url = "https://gitlab.some-enterprise.com/zed-industries/zed/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs";
+        let expected_url = "https://gitlab.some-enterprise.com/example-org/example-repo/-/blob/e6ebe7974deb6bb6cc0e2595c8ec31f0c71084b7/crates/editor/src/git/permalink.rs";
         assert_eq!(permalink.to_string(), expected_url.to_string())
     }
 
     #[test]
     fn test_build_gitlab_self_hosted_permalink_from_https_url() {
         let gitlab =
-            Gitlab::from_remote_url("https://gitlab-instance.big-co.com/zed-industries/zed.git")
+            Gitlab::from_remote_url("https://gitlab-instance.big-co.com/example-org/example-repo.git")
                 .unwrap();
         let permalink = gitlab.build_permalink(
             ParsedGitRemote {
-                owner: "zed-industries".into(),
-                repo: "zed".into(),
+                owner: "example-org".into(),
+                repo: "example-repo".into(),
             },
             BuildPermalinkParams::new(
                 "b2efec9824c45fcc90c9a7eb107a50d1772a60aa",
-                &repo_path("crates/zed/src/main.rs"),
+                &repo_path("crates/app/src/main.rs"),
                 None,
             ),
         );
 
-        let expected_url = "https://gitlab-instance.big-co.com/zed-industries/zed/-/blob/b2efec9824c45fcc90c9a7eb107a50d1772a60aa/crates/zed/src/main.rs";
+        let expected_url = "https://gitlab-instance.big-co.com/example-org/example-repo/-/blob/b2efec9824c45fcc90c9a7eb107a50d1772a60aa/crates/app/src/main.rs";
         assert_eq!(permalink.to_string(), expected_url.to_string())
     }
 
     #[test]
     fn test_build_create_pull_request_url() {
         let remote = ParsedGitRemote {
-            owner: "zed-industries".into(),
-            repo: "zed".into(),
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
         };
 
         let github = Gitlab::public_instance();
@@ -505,10 +505,10 @@ mod tests {
 
         assert_eq!(
             url.as_str(),
-            "https://gitlab.com/zed-industries/zed/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature%2Fnew-feature"
+            "https://gitlab.com/example-org/example-repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature%2Fnew-feature"
         );
 
-        let base_url = Url::parse("https://gitlab.zed.com").unwrap();
+        let base_url = Url::parse("https://gitlab.example.com").unwrap();
         let github = Gitlab::new("GitLab Self-Hosted", base_url);
         let url = github
             .build_create_pull_request_url(&remote, "feature/new-feature")
@@ -516,15 +516,15 @@ mod tests {
 
         assert_eq!(
             url.as_str(),
-            "https://gitlab.zed.com/zed-industries/zed/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature%2Fnew-feature"
+            "https://gitlab.example.com/example-org/example-repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=feature%2Fnew-feature"
         );
     }
 
     #[test]
     fn test_extract_merge_request_from_squash_commit() {
         let remote = ParsedGitRemote {
-            owner: "zed-industries".into(),
-            repo: "zed".into(),
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
         };
 
         let provider = Gitlab::public_instance();
@@ -536,28 +536,77 @@ mod tests {
         assert_eq!(pull_request.number, 456);
         assert_eq!(
             pull_request.url.as_str(),
-            "https://gitlab.com/zed-industries/zed/-/merge_requests/456"
+            "https://gitlab.com/example-org/example-repo/-/merge_requests/456"
         );
+    }
+
+    #[test]
+    fn test_extract_merge_request_from_squash_commit_with_body() {
+        let remote = ParsedGitRemote {
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
+        };
+
+        let provider = Gitlab::public_instance();
+
+        let message = "Add new feature (!456)\n\nLonger description of the change.";
+        let pull_request = provider.extract_pull_request(&remote, message).unwrap();
+
+        assert_eq!(pull_request.number, 456);
+        assert_eq!(
+            pull_request.url.as_str(),
+            "https://gitlab.com/example-org/example-repo/-/merge_requests/456"
+        );
+    }
+
+    #[test]
+    fn test_extract_merge_request_ignores_reference_in_body() {
+        let remote = ParsedGitRemote {
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
+        };
+
+        let provider = Gitlab::public_instance();
+
+        let message = "Add new feature (!50)\n\nFollow-up to the earlier attempt (!7)";
+        let pull_request = provider.extract_pull_request(&remote, message).unwrap();
+
+        assert_eq!(pull_request.number, 50);
+    }
+
+    #[test]
+    fn test_extract_merge_request_prefers_merge_commit_reference() {
+        let remote = ParsedGitRemote {
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
+        };
+
+        let provider = Gitlab::public_instance();
+
+        let message = "Follow up on review (!7)\n\nSee merge request example-org/example-repo!789";
+        let pull_request = provider.extract_pull_request(&remote, message).unwrap();
+
+        assert_eq!(pull_request.number, 789);
     }
 
     #[test]
     fn test_extract_merge_request_from_merge_commit() {
         let remote = ParsedGitRemote {
-            owner: "zed-industries".into(),
-            repo: "zed".into(),
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
         };
 
         let provider = Gitlab::public_instance();
 
         // Test standard merge commit pattern: "See merge request group/project!123"
         let message =
-            "Merge branch 'feature' into 'main'\n\nSee merge request zed-industries/zed!789";
+            "Merge branch 'feature' into 'main'\n\nSee merge request example-org/example-repo!789";
         let pull_request = provider.extract_pull_request(&remote, message).unwrap();
 
         assert_eq!(pull_request.number, 789);
         assert_eq!(
             pull_request.url.as_str(),
-            "https://gitlab.com/zed-industries/zed/-/merge_requests/789"
+            "https://gitlab.com/example-org/example-repo/-/merge_requests/789"
         );
     }
 
@@ -584,8 +633,8 @@ mod tests {
     #[test]
     fn test_extract_merge_request_no_match() {
         let remote = ParsedGitRemote {
-            owner: "zed-industries".into(),
-            repo: "zed".into(),
+            owner: "example-org".into(),
+            repo: "example-repo".into(),
         };
 
         let provider = Gitlab::public_instance();

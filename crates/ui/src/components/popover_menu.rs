@@ -286,7 +286,16 @@ fn show_menu<M: ManagedView>(
 
     window
         .subscribe(&new_menu, cx, move |modal, _: &DismissEvent, window, cx| {
-            if modal.focus_handle(cx).contains_focused(window, cx)
+            let menu_contains_focus = if let Ok(context_menu) =
+                modal.clone().into_any().downcast::<crate::ContextMenu>()
+            {
+                context_menu
+                    .read(cx)
+                    .contains_focused_including_submenus(window, cx)
+            } else {
+                modal.focus_handle(cx).contains_focused(window, cx)
+            };
+            if menu_contains_focus
                 && let Some(previous_focus_handle) = previous_focus_handle.as_ref()
             {
                 window.focus(previous_focus_handle, cx);

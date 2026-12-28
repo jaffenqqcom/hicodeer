@@ -145,6 +145,7 @@ enum IconSource {
 pub struct Icon {
     source: IconSource,
     color: Color,
+    group_hover_color: Option<Color>,
     size: Rems,
     transformation: Transformation,
 }
@@ -154,6 +155,7 @@ impl Icon {
         Self {
             source: IconSource::Embedded(icon.path().into()),
             color: Color::default(),
+            group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
         }
@@ -172,6 +174,7 @@ impl Icon {
         Self {
             source,
             color: Color::default(),
+            group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
         }
@@ -181,6 +184,7 @@ impl Icon {
         Self {
             source: IconSource::ExternalSvg(svg),
             color: Color::default(),
+            group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
         }
@@ -188,6 +192,15 @@ impl Icon {
 
     pub fn color(mut self, color: Color) -> Self {
         self.color = color;
+        self
+    }
+
+    /// Sets the color used while the enclosing unnamed (`""`) group is hovered,
+    /// such as the one set up by [`crate::ButtonLike`].
+    ///
+    /// Not to be exposed outside of the `ui` crate.
+    pub(crate) fn group_hover_color(mut self, color: impl Into<Option<Color>>) -> Self {
+        self.group_hover_color = color.into();
         self
     }
 
@@ -214,6 +227,7 @@ impl Transformable for Icon {
 
 impl RenderOnce for Icon {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let group_hover_color = self.group_hover_color.map(|color| color.color(cx));
         match self.source {
             IconSource::Embedded(path) => svg()
                 .with_transformation(self.transformation)
@@ -221,6 +235,9 @@ impl RenderOnce for Icon {
                 .flex_none()
                 .path(path)
                 .text_color(self.color.color(cx))
+                .when_some(group_hover_color, |this, hover_color| {
+                    this.group_hover("", |style| style.text_color(hover_color))
+                })
                 .into_any_element(),
             IconSource::ExternalSvg(path) => svg()
                 .external_path(path)
@@ -228,6 +245,9 @@ impl RenderOnce for Icon {
                 .size(self.size)
                 .flex_none()
                 .text_color(self.color.color(cx))
+                .when_some(group_hover_color, |this, hover_color| {
+                    this.group_hover("", |style| style.text_color(hover_color))
+                })
                 .into_any_element(),
             IconSource::External(path) => img(path)
                 .size(self.size)

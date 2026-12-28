@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
     DefaultDiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
-    actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
+    actions::{GoToHunk, GoToPreviousHunk},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use gpui::{
@@ -52,9 +52,6 @@ actions!(
         ToggleDiffBase,
         /// Adds files to the git staging area.
         Add,
-        /// Opens a new agent thread with the branch diff for review.
-        ReviewDiff,
-        LeaderAndFollower,
         /// Compare with a specific branch
         CompareWithBranch,
     ]
@@ -185,35 +182,6 @@ impl ProjectDiff {
         }
     }
 
-    pub fn deploy_at_project_path(
-        workspace: &mut Workspace,
-        project_path: ProjectPath,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        telemetry::event!("Git Diff Opened", source = "Agent Panel");
-        let existing = workspace.items_of_type::<Self>(cx).next();
-        let project_diff = if let Some(existing) = existing {
-            workspace.activate_item(&existing, true, true, window, cx);
-            existing
-        } else {
-            let workspace_handle = cx.entity();
-            let project_diff =
-                cx.new(|cx| Self::new(workspace.project().clone(), workspace_handle, window, cx));
-            workspace.add_item_to_active_pane(
-                Box::new(project_diff.clone()),
-                None,
-                true,
-                window,
-                cx,
-            );
-            project_diff
-        };
-        project_diff.update(cx, |project_diff, cx| {
-            project_diff.move_to_project_path(&project_path, window, cx);
-        });
-    }
-
     pub fn autoscroll(&self, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
@@ -306,17 +274,6 @@ impl ProjectDiff {
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
     }
 
-    pub fn move_to_project_path(
-        &mut self,
-        project_path: &ProjectPath,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.diff.update(cx, |diff, cx| {
-            diff.move_to_project_path(project_path, window, cx)
-        });
-    }
-
     fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diff
             .update(cx, |diff, cx| diff.move_to_beginning(window, cx));
@@ -324,11 +281,6 @@ impl ProjectDiff {
 
     pub fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
         self.diff.read(cx).calculate_changed_lines(cx)
-    }
-
-    /// Returns the total count of review comments across all hunks/files.
-    pub fn total_review_comment_count(&self, cx: &App) -> usize {
-        self.diff.read(cx).total_review_comment_count()
     }
 
     /// Returns the splittable editor of the currently-shown diff view.
@@ -816,7 +768,6 @@ impl Render for ProjectDiffToolbar {
         };
         let focus_handle = project_diff.focus_handle(cx);
         let button_states = project_diff.read(cx).button_states(cx);
-        let review_count = project_diff.read(cx).total_review_comment_count(cx);
 
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
         let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
@@ -960,44 +911,7 @@ impl Render for ProjectDiffToolbar {
                         this.dispatch_action(&Commit, window, cx);
                     })),
             )
-            .when(review_count > 0, |el| {
-                el.child(Divider::vertical()).child(
-                    render_send_review_to_agent_button(review_count, &focus_handle).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.dispatch_action(&SendReviewToAgent, window, cx)
-                        }),
-                    ),
-                )
-            })
     }
-}
-
-pub(crate) fn render_send_review_to_agent_button(
-    review_count: usize,
-    focus_handle: &FocusHandle,
-) -> Button {
-    Button::new(
-        "send-review",
-        {
-        let __zed_i18n_arg_0 = format!("{}", review_count);
-        localization::format_message(
-            "Send Review to Agent ({})",
-            &[
-                ("0", __zed_i18n_arg_0)
-            ],
-        )
-    },
-    )
-    .start_icon(
-        Icon::new(IconName::ZedAssistant)
-            .size(IconSize::Small)
-            .color(Color::Muted),
-    )
-    .tooltip(Tooltip::for_action_title_in(
-        localization::localized_str!("Send all review comments to the Agent panel"),
-        &SendReviewToAgent,
-        focus_handle,
-    ))
 }
 
 #[cfg(test)]
@@ -1221,6 +1135,95 @@ mod tests {
                     .is_none()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_project_search_uses_focused_diff_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            search::init(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "bug.txt": "new text\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("bug.txt", "old text\n".into())],
+        );
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+        cx.focus(&workspace);
+        cx.update(|window, cx| {
+            window.dispatch_action(git_actions::ViewUncommittedChanges.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        let project_diff = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("uncommitted changes should open a ProjectDiff")
+        });
+
+        for (style, select_left, selection, expected_query) in [
+            (DiffViewStyle::Split, true, "«old textˇ»\n", "old text"),
+            (DiffViewStyle::Split, false, "«new textˇ»\n", "new text"),
+            (
+                DiffViewStyle::Unified,
+                false,
+                "«old textˇ»\nnew text\n",
+                "old text",
+            ),
+        ] {
+            cx.update(|window, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_style = Some(style);
+                    });
+                });
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_item(&project_diff, true, true, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            let editor = project_diff.read_with(cx, |diff, cx| {
+                let editor = diff.editor(cx);
+                let editor = editor.read(cx);
+                if select_left {
+                    editor
+                        .lhs_editor()
+                        .expect("split diff should have a left editor")
+                        .clone()
+                } else {
+                    editor.rhs_editor().clone()
+                }
+            });
+            let mut editor_cx = EditorTestContext::for_editor_in(editor, cx).await;
+            editor_cx.set_selections_state(selection);
+            editor_cx.cx.run_until_parked();
+            editor_cx.dispatch_action(workspace::DeploySearch::default());
+            workspace.read_with(&editor_cx.cx, |workspace, cx| {
+                let search = workspace
+                    .active_item_as::<search::ProjectSearchView>(cx)
+                    .expect("DeploySearch should activate project search");
+                assert_eq!(search.read(cx).search_query_text(cx), expected_query);
+            });
+        }
     }
 
     #[gpui::test]

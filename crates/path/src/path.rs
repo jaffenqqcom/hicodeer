@@ -12,7 +12,7 @@ use anyhow::Context;
 use std::os::unix::prelude::OsStrExt;
 use std::{
     borrow::Cow,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 #[cfg(windows)]
@@ -114,6 +114,14 @@ impl PathStyle {
                         && path_like[1..]
                             .strip_prefix(':')
                             .is_some_and(|path| path.starts_with('/') || path.starts_with('\\')))
+    }
+
+    pub fn has_root(&self, path: &Path) -> bool {
+        self.components(path).has_root()
+    }
+
+    pub fn has_prefix(&self, path: &Path) -> bool {
+        self.components(path).has_prefix()
     }
 
     pub fn is_windows(&self) -> bool {
@@ -295,6 +303,34 @@ impl PathStyle {
         )
     }
 
+    pub fn normalize_lexically(self, path: impl AsRef<Path>) -> PathBuf {
+        let path = path.as_ref();
+        let mut normalized: Vec<Component<'_>> = Vec::new();
+
+        for component in self.components(path) {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => match normalized.last() {
+                    Some(Component::Normal(_)) => {
+                        normalized.pop();
+                    }
+                    // There is no parent above a root, so discard the attempt.
+                    Some(Component::RootDir) => {}
+                    _ => normalized.push(component),
+                },
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                    normalized.push(component);
+                }
+            }
+        }
+
+        if normalized.is_empty() && !path.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            self.collect_components(normalized)
+        }
+    }
+
     pub fn file_name<'a>(&self, path: &'a Path) -> Option<&'a OsStr> {
         self.components(path).next_back().and_then(|p| match p {
             Component::Normal(p) => Some(p),
@@ -358,6 +394,32 @@ impl PathStyle {
         } else {
             None
         }
+    }
+
+    fn collect_components<'a>(
+        self,
+        components: impl IntoIterator<Item = Component<'a>>,
+    ) -> PathBuf {
+        let mut result = OsString::new();
+        let mut need_sep = false;
+
+        for component in components {
+            match component {
+                Component::Prefix(_) | Component::RootDir => {
+                    result.push(component.as_os_str(self));
+                    need_sep = false;
+                }
+                _ => {
+                    if need_sep {
+                        result.push(self.primary_separator());
+                    }
+                    result.push(component.as_os_str(self));
+                    need_sep = true;
+                }
+            }
+        }
+
+        PathBuf::from(result)
     }
 }
 

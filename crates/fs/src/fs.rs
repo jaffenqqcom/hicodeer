@@ -31,8 +31,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::mem::MaybeUninit;
 
 use async_tar::Archive;
-use futures::{AsyncRead, Stream, StreamExt, future::BoxFuture};
-use git::repository::{GitRepository, RealGitRepository};
+use futures::{AsyncRead, FutureExt as _, Stream, StreamExt, future::BoxFuture};
+use git::repository::{GitRepository, RealGitRepository, untrusted_git_command};
 #[cfg(windows)]
 use is_executable::IsExecutable;
 use rope::Rope;
@@ -190,6 +190,12 @@ pub trait Fs: Send + Sync {
     -> Result<()>;
     async fn git_clone(&self, abs_work_directory: &Path, repo_url: &str) -> Result<()>;
     async fn git_config(&self, abs_work_directory: &Path, args: Vec<String>) -> Result<String>;
+    async fn git_command(
+        &self,
+        git_binary_path: &Path,
+        abs_work_directory: &Path,
+        args: Vec<String>,
+    ) -> Result<String>;
     fn is_fake(&self) -> bool;
     async fn is_case_sensitive(&self) -> bool;
     fn subscribe_to_jobs(&self) -> JobEventReceiver;
@@ -1365,6 +1371,35 @@ impl Fs for RealFs {
             anyhow::bail!(err);
         }
 
+        String::from_utf8(output.stdout).map_err(Into::into)
+    }
+
+    async fn git_command(
+        &self,
+        git_binary_path: &Path,
+        abs_work_directory: &Path,
+        args: Vec<String>,
+    ) -> Result<String> {
+        let mut command = untrusted_git_command(
+            git_binary_path,
+            abs_work_directory,
+            self.executor.clone(),
+            &args,
+        );
+        command.kill_on_drop(true);
+        let output = command.output().fuse();
+        let timeout = futures::FutureExt::fuse(smol::Timer::after(Duration::from_secs(5)));
+        futures::pin_mut!(output, timeout);
+        let output = futures::select_biased! {
+            output = output => output?,
+            _ = timeout => {
+                log::warn!("git command in {abs_work_directory:?} timed out");
+                anyhow::bail!("git command in {abs_work_directory:?} timed out");
+            }
+        };
+        if !output.status.success() {
+            anyhow::bail!(String::from_utf8(output.stderr)?);
+        }
         String::from_utf8(output.stdout).map_err(Into::into)
     }
 
@@ -3521,6 +3556,15 @@ impl Fs for FakeFs {
 
     async fn git_config(&self, _abs_work_directory: &Path, _args: Vec<String>) -> Result<String> {
         anyhow::bail!("Git config is not supported in fake Fs")
+    }
+
+    async fn git_command(
+        &self,
+        _git_binary_path: &Path,
+        _abs_work_directory: &Path,
+        _args: Vec<String>,
+    ) -> Result<String> {
+        anyhow::bail!("Git commands are not supported in fake Fs")
     }
 
     fn record_watcher_diagnostics(&self) -> Option<fs_watcher::WatchRecording> {

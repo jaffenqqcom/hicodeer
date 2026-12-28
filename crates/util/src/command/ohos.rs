@@ -468,7 +468,7 @@ impl Command {
             // on-device copy is only the fallback for a daemon that cannot be
             // reached.
             if prefers_daemon(&self.program) {
-                match spawn_remote(self) {
+                match spawn_remote_or_local(self) {
                     Ok(child) => return Ok(child),
                     Err(error) => log::warn!(
                         "util::command::spawn: {} unavailable through the daemon ({error}); \
@@ -482,7 +482,7 @@ impl Command {
             // the VM.
             return spawn_local(self);
         }
-        spawn_remote(self)
+        spawn_remote_or_local(self)
     }
 
     pub async fn output(&mut self) -> io::Result<Output> {
@@ -558,6 +558,29 @@ fn daemon_program_name(program: &OsStr) -> String {
         return name.to_string_lossy().into_owned();
     }
     program.to_string_lossy().into_owned()
+}
+
+/// Spawns through the daemon; when the daemon executor is unavailable
+/// (`NotFound`: not registered, or the pool cannot connect), falls back to a
+/// plain local exec of the program as given. If that local attempt also fails,
+/// the original daemon error is returned unchanged.
+fn spawn_remote_or_local(command: &Command) -> io::Result<Child> {
+    match spawn_remote(command) {
+        Ok(child) => Ok(child),
+        Err(remote_error) if remote_error.kind() == io::ErrorKind::NotFound => {
+            match spawn_local_binary(command) {
+                Ok(child) => Ok(child),
+                Err(_) => Err(remote_error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Fork a command locally with its program used verbatim (no HNP whitelist
+/// lookup and no tool environment tuning), for the daemon-unavailable fallback.
+fn spawn_local_binary(command: &Command) -> io::Result<Child> {
+    spawn_local_with(command, Path::new(&command.program), false)
 }
 
 /// Spawns `command` through the daemon executor.
@@ -659,7 +682,12 @@ fn local_stdio(stdio: Stdio) -> std::process::Stdio {
 #[allow(clippy::disallowed_methods)]
 fn spawn_local(command: &Command) -> io::Result<Child> {
     let exe = resolve_local_program(&command.program)?;
-    let mut child_command = std::process::Command::new(&exe);
+    spawn_local_with(command, &exe, true)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn spawn_local_with(command: &Command, exe: &Path, tune_env: bool) -> io::Result<Child> {
+    let mut child_command = std::process::Command::new(exe);
     child_command.args(&command.args);
     child_command.stdin(local_stdio(command.stdin_cfg));
     child_command.stdout(local_stdio(command.stdout_cfg));
@@ -680,7 +708,9 @@ fn spawn_local(command: &Command) -> io::Result<Child> {
             }
         }
     }
-    apply_local_tool_env(&mut child_command, &exe);
+    if tune_env {
+        apply_local_tool_env(&mut child_command, exe);
+    }
     let mut process = child_command.spawn().map_err(|error| {
         log::error!(
             "util::command::spawn_local: spawn {} failed: {error} (HNP type 'private' may deny \

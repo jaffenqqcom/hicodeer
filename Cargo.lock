@@ -5685,7 +5685,9 @@ dependencies = [
  "tree-sitter-md",
  "ui",
  "ui_input",
+ "unicode-width 0.2.2",
  "unindent",
+ "url",
  "util",
  "watch",
  "workspace",
@@ -12696,6 +12698,7 @@ dependencies = [
  "tempfile",
  "terminal",
  "text",
+ "time",
  "toml 0.9.8",
  "tracing",
  "unindent",
@@ -20627,7 +20630,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.26.5"
+version = "1.30.0"
 dependencies = [
  "action_log",
  "activity_indicator",

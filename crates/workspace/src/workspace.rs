@@ -9140,6 +9140,51 @@ impl Workspace {
         });
     }
 
+    /// Propagates restricted worktree state from `source_workspace`.
+    ///
+    /// New worktrees start restricted; when the user already chose to keep the
+    /// source's restricted worktrees restricted, the new workspace inherits
+    /// that decision and dismisses the trust prompt it opened on creation.
+    pub fn inherit_restricted_worktrees(
+        &mut self,
+        source_workspace: &Entity<Workspace>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if source_workspace.entity_id() == cx.entity_id() {
+            return Task::ready(());
+        }
+        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+            return Task::ready(());
+        };
+        let source_store = source_workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .worktree_store();
+        let own_store = self.project().read(cx).worktree_store();
+        let (source_paths, own_paths, source_kept) =
+            trusted_worktrees.read_with(cx, |trusted_worktrees, cx| {
+                let source_paths =
+                    trusted_worktrees.restricted_worktree_paths(&source_store, cx);
+                let own_paths = trusted_worktrees.restricted_worktree_paths(&own_store, cx);
+                let source_kept = trusted_worktrees.all_kept_restricted(&source_paths);
+                (source_paths, own_paths, source_kept)
+            });
+        if source_paths.is_empty() || own_paths.is_empty() || !source_kept {
+            return Task::ready(());
+        }
+        trusted_worktrees.update(cx, |trusted_worktrees, _| {
+            trusted_worktrees.keep_restricted_paths(own_paths);
+        });
+        if let Some(security_modal) = self.active_modal::<SecurityModal>(cx) {
+            security_modal.update(cx, |security_modal, cx| {
+                security_modal.dismiss_inherited_restriction(cx)
+            });
+        }
+        Task::ready(())
+    }
+
     pub fn show_worktree_trust_security_modal(
         &mut self,
         toggle: bool,
@@ -9163,6 +9208,16 @@ impl Workspace {
             );
             if has_restricted_worktrees {
                 let project = self.project().read(cx);
+                if !toggle
+                    && let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx)
+                    && trusted_worktrees.read_with(cx, |trusted_worktrees, cx| {
+                        let restricted_paths = trusted_worktrees
+                            .restricted_worktree_paths(&project.worktree_store(), cx);
+                        trusted_worktrees.all_kept_restricted(&restricted_paths)
+                    })
+                {
+                    return;
+                }
                 let remote_host = project
                     .remote_connection_options(cx)
                     .map(RemoteHostLocation::from);

@@ -3,8 +3,8 @@ use crate::{
     ListSeparator, ListSubHeader, Tooltip, prelude::*, utils::WithRemSize,
 };
 use gpui::{
-    Action, Anchor, AnyElement, App, Bounds, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
+    Action, Anchor, AnyElement, AnyView, App, Bounds, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
     Size, Subscription, TaskExt, anchored, canvas, prelude::*, px, relative,
 };
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
@@ -58,6 +58,7 @@ pub enum ContextMenuItem {
         selectable: bool,
         documentation_aside: Option<DocumentationAside>,
     },
+    EmbeddedView(AnyView),
     Submenu {
         label: SharedString,
         icon: Option<IconName>,
@@ -220,6 +221,9 @@ pub struct ContextMenu {
     clicked: bool,
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
+    parent_key_context: Option<KeyContext>,
+    isolate_submenu_key_context: bool,
+    content_focus_handle: Option<FocusHandle>,
     _on_blur_subscription: Subscription,
     keep_open_on_confirm: bool,
     fixed_width: Option<DefiniteLength>,
@@ -318,8 +322,8 @@ impl ContextMenu {
 
                     if this.main_menu.is_none() {
                         if let SubmenuState::Open(open_submenu) = &this.submenu_state {
-                            let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
-                            if submenu_focus.contains_focused(window, cx) {
+                            let submenu = open_submenu.entity.read(cx);
+                            if submenu.focus_handle.contains_focused(window, cx) {
                                 return;
                             }
                         }
@@ -353,6 +357,9 @@ impl ContextMenu {
                     clicked: false,
                     end_slot_action: None,
                     key_context: "menu".into(),
+                    parent_key_context: None,
+                    isolate_submenu_key_context: false,
+                    content_focus_handle: None,
                     _on_blur_subscription,
                     keep_open_on_confirm: true,
                     fixed_width: None,
@@ -400,6 +407,9 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
+                isolate_submenu_key_context: false,
+                content_focus_handle: None,
                 _on_blur_subscription: cx.on_blur(
                     &focus_handle,
                     window,
@@ -415,7 +425,7 @@ impl ContextMenu {
                         if this.main_menu.is_none() {
                             if let SubmenuState::Open(open_submenu) = &this.submenu_state {
                                 let submenu_focus =
-                                    open_submenu.entity.read(cx).focus_handle.clone();
+                                    open_submenu.entity.read(cx).submenu_focus_target();
                                 if submenu_focus.contains_focused(window, cx) {
                                     return;
                                 }
@@ -446,6 +456,9 @@ impl ContextMenu {
 
         self.items = new_menu.items;
         self.spacing = new_menu.spacing;
+        self.parent_key_context = new_menu.parent_key_context;
+        self.isolate_submenu_key_context = new_menu.isolate_submenu_key_context;
+        self.content_focus_handle = new_menu.content_focus_handle;
 
         cx.notify();
     }
@@ -887,6 +900,60 @@ impl ContextMenu {
         self
     }
 
+    /// Adds an ancestor context so the focused menu's navigation bindings take precedence.
+    pub fn parent_key_context<C, E>(mut self, context: C) -> Self
+    where
+        C: TryInto<KeyContext, Error = E>,
+        E: std::fmt::Display,
+    {
+        self.parent_key_context = context.try_into().ok();
+        self
+    }
+
+    /// Omits the parent key context while a submenu has focus so embedded inputs
+    /// do not inherit the parent menu's shortcuts.
+    pub fn isolate_submenu_key_context(mut self) -> Self {
+        self.isolate_submenu_key_context = true;
+        self
+    }
+
+    pub fn embedded_view(mut self, view: impl Into<AnyView>) -> Self {
+        self.items.push(ContextMenuItem::EmbeddedView(view.into()));
+        self
+    }
+
+    /// Focuses this handle instead of the menu when it opens as a submenu.
+    /// The handle must be tracked by an element inside the menu.
+    pub fn focus_content(mut self, focus_handle: FocusHandle) -> Self {
+        self.content_focus_handle = Some(focus_handle);
+        self
+    }
+
+    fn submenu_focus_target(&self) -> FocusHandle {
+        self.content_focus_handle
+            .clone()
+            .unwrap_or_else(|| self.focus_handle.clone())
+    }
+
+    /// Whether this menu or an open submenu currently holds window focus.
+    pub(crate) fn contains_focused_including_submenus(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if self.focus_handle.contains_focused(window, cx) {
+            return true;
+        }
+        if let SubmenuState::Open(open_submenu) = &self.submenu_state {
+            let submenu = open_submenu.entity.read(cx);
+            return submenu.contains_focused_including_submenus(window, cx)
+                || submenu
+                    .submenu_focus_target()
+                    .contains_focused(window, cx);
+        }
+        false
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.selected_index
     }
@@ -906,7 +973,7 @@ impl ContextMenu {
             );
 
             if let SubmenuState::Open(open_submenu) = &self.submenu_state {
-                let focus_handle = open_submenu.entity.read(cx).focus_handle.clone();
+                let focus_handle = open_submenu.entity.read(cx).submenu_focus_target();
                 window.focus(&focus_handle, cx);
                 open_submenu.entity.update(cx, |submenu, cx| {
                     submenu.select_first(&SelectFirst, window, cx);
@@ -962,7 +1029,7 @@ impl ContextMenu {
             );
 
             if let SubmenuState::Open(open_submenu) = &self.submenu_state {
-                let focus_handle = open_submenu.entity.read(cx).focus_handle.clone();
+                let focus_handle = open_submenu.entity.read(cx).submenu_focus_target();
                 window.focus(&focus_handle, cx);
                 open_submenu.entity.update(cx, |submenu, cx| {
                     submenu.select_first(&SelectFirst, window, cx);
@@ -1150,7 +1217,7 @@ impl ContextMenu {
         );
 
         if let SubmenuState::Open(open_submenu) = &self.submenu_state {
-            let focus_handle = open_submenu.entity.read(cx).focus_handle.clone();
+            let focus_handle = open_submenu.entity.read(cx).submenu_focus_target();
             window.focus(&focus_handle, cx);
             open_submenu.entity.update(cx, |submenu, cx| {
                 submenu.select_first(&SelectFirst, window, cx);
@@ -1268,6 +1335,9 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
+                isolate_submenu_key_context: false,
+                content_focus_handle: None,
                 _on_blur_subscription,
                 keep_open_on_confirm: false,
                 fixed_width: None,
@@ -1327,11 +1397,6 @@ impl ContextMenu {
             .main_menu_observed_bounds
             .get()
             .is_some_and(|bounds| bounds.right() + px(200.0) > window.viewport_size().width);
-
-        // If we're switching from one submenu item to another, throw away any previously-captured
-        // offset so we don't reuse a stale position.
-        self.main_menu_observed_bounds.set(None);
-        self.submenu_trigger_bounds.set(None);
 
         self.submenu_safety_threshold_x = None;
         self.hover_target = HoverTarget::MainMenu;
@@ -1419,6 +1484,7 @@ impl ContextMenu {
         let is_active_descendant = |selectable: bool| selectable && Some(ix) == self.selected_index;
         match item {
             ContextMenuItem::Separator => ListSeparator.into_any_element(),
+            ContextMenuItem::EmbeddedView(view) => view.clone().into_any_element(),
             ContextMenuItem::Header(header) => ListSubHeader::new(header.clone())
                 .inset(true)
                 .into_any_element(),
@@ -1594,9 +1660,7 @@ impl ContextMenu {
                             {
                                 let trigger_bounds_cell = self.submenu_trigger_bounds.clone();
                                 move |bounds, _window, _cx| {
-                                    if toggle_state {
-                                        trigger_bounds_cell.set(Some(bounds));
-                                    }
+                                    trigger_bounds_cell.set(Some(bounds));
                                 }
                             },
                             |_bounds, _state, _window, _cx| {},
@@ -2149,7 +2213,7 @@ impl ContextMenu {
 
                 if context_menu.main_menu.is_none() {
                     if let SubmenuState::Open(open_submenu) = &context_menu.submenu_state {
-                        let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
+                        let submenu_focus = open_submenu.entity.read(cx).submenu_focus_target();
                         if submenu_focus.contains_focused(window, cx) {
                             return;
                         }
@@ -2187,6 +2251,9 @@ impl ContextMenu {
             clicked: false,
             end_slot_action: None,
             key_context: SharedString::from("menu"),
+            parent_key_context: None,
+            isolate_submenu_key_context: false,
+            content_focus_handle: None,
             _on_blur_subscription,
             keep_open_on_confirm: false,
             fixed_width: None,
@@ -2212,7 +2279,8 @@ impl ContextMenuItem {
             ContextMenuItem::Header(_)
             | ContextMenuItem::HeaderWithLink(_, _, _)
             | ContextMenuItem::Separator
-            | ContextMenuItem::Label { .. } => false,
+            | ContextMenuItem::Label { .. }
+            | ContextMenuItem::EmbeddedView(_) => false,
             ContextMenuItem::Entry(ContextMenuEntry { disabled, .. }) => !disabled,
             ContextMenuItem::CustomEntry { selectable, .. } => *selectable,
             ContextMenuItem::Submenu { .. } => true,
@@ -2232,8 +2300,13 @@ impl Render for ContextMenu {
         let window_size = window.viewport_size();
         let rem_size = window.rem_size();
         let is_wide_window = window_size.width / rem_size > rems_from_px(800_f32).0;
+        let only_embedded_views = !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| matches!(item, ContextMenuItem::EmbeddedView(_)));
 
-        let mut focus_submenu: Option<FocusHandle> = None;
+        let mut focus_submenu: Option<(FocusHandle, FocusHandle)> = None;
 
         let submenu_container = match &mut self.submenu_state {
             SubmenuState::Open(open_submenu) => {
@@ -2260,7 +2333,11 @@ impl Render for ContextMenu {
                         open_submenu.offset = Some(offset);
                     }
 
-                    focus_submenu = Some(open_submenu.entity.read(cx).focus_handle.clone());
+                    let submenu = open_submenu.entity.read(cx);
+                    focus_submenu = Some((
+                        submenu.focus_handle.clone(),
+                        submenu.submenu_focus_target(),
+                    ));
                     Some((
                         open_submenu.item_index,
                         open_submenu.entity.clone(),
@@ -2312,8 +2389,8 @@ impl Render for ContextMenu {
                 .flex()
                 .flex_row()
                 .flex_shrink_0()
-                .child(
-                    v_flex()
+                .child({
+                    let menu = v_flex()
                         .id("context-menu")
                         .role(Role::Menu)
                         .max_h(vh(0.75, window))
@@ -2389,21 +2466,35 @@ impl Render for ContextMenu {
                                 }
                             }
                             el
-                        })
-                        .child(
-                            List::new().children(
-                                self.items
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(ix, item)| self.render_menu_item(ix, item, window, cx)),
-                            ),
-                        ),
-                )
+                        });
+                    if only_embedded_views {
+                        menu.children(self.items.iter().enumerate().map(|(ix, item)| {
+                            self.render_menu_item(ix, item, window, cx)
+                        }))
+                    } else {
+                        menu.child(List::new().children(
+                            self.items.iter().enumerate().map(|(ix, item)| {
+                                self.render_menu_item(ix, item, window, cx)
+                            }),
+                        ))
+                    }
+                })
         };
 
-        if let Some(focus_handle) = focus_submenu.as_ref() {
-            window.focus(focus_handle, cx);
+        if let Some((submenu_focus_handle, focus_target)) = focus_submenu.as_ref()
+            && (!submenu_focus_handle.contains_focused(window, cx)
+                || submenu_focus_handle.is_focused(window))
+        {
+            window.focus(focus_target, cx);
         }
+
+        let isolate_parent_key_context = self.isolate_submenu_key_context
+            && matches!(&self.submenu_state, SubmenuState::Open(_))
+            && !self.focus_handle.is_focused(window);
+        let parent_key_context = self
+            .parent_key_context
+            .clone()
+            .filter(|_| !isolate_parent_key_context);
 
         if is_wide_window {
             let menu_bounds = self.main_menu_observed_bounds.get();
@@ -2422,6 +2513,7 @@ impl Render for ContextMenu {
             };
 
             div()
+                .when_some(parent_key_context, |this, context| this.key_context(context))
                 .relative()
                 .child(render_menu(cx, window))
                 // Only render the aside once we have trigger bounds to avoid flicker.
@@ -2450,6 +2542,7 @@ impl Render for ContextMenu {
                 )
         } else {
             v_flex()
+                .when_some(parent_key_context, |this, context| this.key_context(context))
                 .w_full()
                 .relative()
                 .gap_1()

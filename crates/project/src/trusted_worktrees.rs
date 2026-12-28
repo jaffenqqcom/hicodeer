@@ -137,6 +137,9 @@ pub struct TrustedWorktreesStore {
     db_trusted_paths: DbTrustedPaths,
     trusted_paths: TrustedPaths,
     restricted: HashMap<WeakEntity<WorktreeStore>, HashSet<WorktreeId>>,
+    /// Restricted paths the user explicitly chose to keep restricted, so new
+    /// workspaces in the same group can inherit without re-prompting.
+    kept_restricted_paths: HashSet<Arc<Path>>,
     worktree_trust_serialization: Task<()>,
 }
 
@@ -241,6 +244,7 @@ impl TrustedWorktreesStore {
             trusted_paths: HashMap::default(),
             worktree_stores: HashMap::default(),
             restricted: HashMap::default(),
+            kept_restricted_paths: HashSet::default(),
             worktree_trust_serialization: Task::ready(()),
         }
     }
@@ -272,6 +276,37 @@ impl TrustedWorktreesStore {
             .get(&worktree_store.downgrade())
             .unwrap()
             .clone()
+    }
+
+    /// Absolute paths of all currently restricted worktrees in `worktree_store`.
+    pub fn restricted_worktree_paths(
+        &self,
+        worktree_store: &Entity<WorktreeStore>,
+        cx: &App,
+    ) -> Vec<Arc<Path>> {
+        self.restricted
+            .get(&worktree_store.downgrade())
+            .map(|restricted| {
+                restricted
+                    .iter()
+                    .filter_map(|id| worktree_store.read(cx).worktree_for_id(*id, cx))
+                    .map(|worktree| worktree.read(cx).abs_path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Marks restricted paths as deliberately kept restricted (user declined trust).
+    pub fn keep_restricted_paths(&mut self, abs_paths: impl IntoIterator<Item = Arc<Path>>) {
+        self.kept_restricted_paths.extend(abs_paths);
+    }
+
+    /// Whether every given restricted path was already kept restricted by the user.
+    pub fn all_kept_restricted(&self, abs_paths: &[Arc<Path>]) -> bool {
+        !abs_paths.is_empty()
+            && abs_paths
+                .iter()
+                .all(|abs_path| self.kept_restricted_paths.contains(abs_path))
     }
 
     /// Adds certain entities on this host to the trusted list.
@@ -453,6 +488,7 @@ impl TrustedWorktreesStore {
     /// Requires Zed's restart to take proper effect.
     pub fn clear_trusted_paths(&mut self) {
         self.trusted_paths.clear();
+        self.kept_restricted_paths.clear();
         self.db_trusted_paths.clear();
     }
 

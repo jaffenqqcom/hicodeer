@@ -6960,6 +6960,12 @@ impl Window {
         self.a11y.debug_tree_json()
     }
 
+    /// Activates the accessibility tree for subsequent frames in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn activate_accessibility_for_test(&mut self) {
+        self.a11y.activate_for_test();
+    }
+
     /// Register a listener for an accessibility action on a specific node.
     /// The listener will be called when a screen reader requests the given
     /// action on the node identified by `node_id`.
